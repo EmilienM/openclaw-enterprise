@@ -12,10 +12,10 @@ Use disposable local k3d with enforcing NetworkPolicies. Fixtures exclude real g
 
 ## Local Kubernetes installation
 
-Install k3d, kubectl, Helm, `certutil`, and Chromium with sandbox support.
-Use a disposable container engine with image-build capacity. The
-Keycloak cases need free, bindable loopback port 443 and must not run beside
-the standalone Keycloak lane. Run these commands from the trusted checkout root:
+Install k3d, kubectl, Helm, `certutil`, and Chromium with sandbox support on a
+disposable container engine with image-build capacity. The Keycloak cases need free,
+bindable loopback port 443 and must not run beside the standalone Keycloak lane. From the
+trusted checkout root:
 
 ```sh
 pnpm install --frozen-lockfile
@@ -26,9 +26,8 @@ OCC_TEST_DEV_UP_K3D_REAL=1 node --test --test-concurrency=1 tests/integration/de
 
 The tests cover installation, cleanup, workspace boundaries, NetworkPolicy,
 sandboxing, and Keycloak. Model responses are fixtures. Failed cleanup retains
-state for `occ dev down`. See [hosted execution](README.md#run-the-hosted-local-installation-lane).
-
-See [Podman verification](ci.md#native-podman-advisory).
+state for `occ dev down`. See [hosted execution](README.md#run-the-hosted-local-installation-lane)
+and [Podman verification](ci.md#native-podman-advisory).
 
 ## Kubernetes HTTP fixture
 
@@ -37,7 +36,7 @@ Use Kubernetes 1.35+, Docker, k3d, `kubectl`, and a
 cluster name if `oce` exists. Default kubeconfig and context remain unchanged.
 Set `OCC_TEST_KUBERNETES_PLUGIN_STATUS_PROXY_CIDRS` to the actual
 [API-server Pod-proxy source CIDRs](../reference/drivers/kubernetes-compute/networking-and-isolation.md#networking)
-as a comma-separated list before running the tests.
+as a comma-separated list.
 
 ```sh
 mkdir -m 700 -p /tmp/oce-k3d
@@ -64,9 +63,9 @@ OCC_TEST_DATABASE_URL=postgresql://occ_app:occ-app-local@127.0.0.1:55432/opencla
     tests/integration/kubernetes-compute-driver-real.test.ts
 ```
 
-Run sequentially against this database without skips.
-Missing selectors or database skip cases; partial selectors fail. Coverage:
+Run sequentially against this database. Missing selectors or database skip; partial selectors fail. Coverage:
 API, worker, Driver, RBAC, storage, lifecycle and network isolation.
+Native runtime mode: [Run the compute suite natively](compute-native.md).
 Verify cloud volume detach and node fencing separately.
 
 The [State and Lifecycle check](ci/required-checks.md#scenarios) traces a deploy
@@ -104,9 +103,9 @@ OCC_TEST_KUBERNETES_IMAGE=oce-fixture:local \
 ```
 
 Checks cover isolation, management DNS/API/Git TCP reachability, denied ports and
-destinations, and grant withdrawal. TLS-preserving API proxies verify withdrawal;
-a controlled discovery snapshot tests removal of the last backend. Its CI lane owns
-a separate cluster and awaits slice and namespace cleanup. No database or model credentials
+destinations, and grant withdrawal: TLS-preserving API proxies verify withdrawal, a
+controlled discovery snapshot tests removal of the last backend, and the CI lane's
+separate cluster awaits slice and namespace cleanup. No database or model credentials
 are required.
 
 ## Kubernetes model turns and Secrets
@@ -127,11 +126,10 @@ builds the images and prepares its own cluster and database:
 ./scripts/k3d --model-id gpt-6-astra
 ```
 
-The demo completes a model turn and serves Control UI at
-`http://127.0.0.1:18888` and OCC at `http://127.0.0.1:18889`. It prints a
-password-copy command. Keep the process running to use the interfaces. Without
-`OPENAI_API_KEY`, the interactive demo prompts without echo; `test` requires
-the variable. For a custom Codex Responses endpoint, use:
+The demo completes a model turn, serves Control UI at `http://127.0.0.1:18888`
+and OCC at `http://127.0.0.1:18889`, prints a password-copy command, and keeps
+running while the interfaces are in use. Without `OPENAI_API_KEY` the demo
+prompts without echo; `test` requires it. For a custom Codex Responses endpoint, use:
 
 ```sh
 ./scripts/k3d test --harness codex \
@@ -140,9 +138,9 @@ the variable. For a custom Codex Responses endpoint, use:
 
 `./scripts/k3d info` shows connections. Reset retains images. After namespace
 removal, duplicate journal IDs stop database cleanup and preserve the journal.
-Preparation pins images against kubelet collection. To replace older environments, change images,
-or recover from failed preparation, delete the environment with
-`./scripts/k3d down --harness codex` (or `openclaw`), then prepare again.
+Preparation pins images against kubelet collection. To replace environments or recover
+from failed preparation, delete it with `./scripts/k3d down --harness codex` (or `openclaw`),
+then prepare again.
 Default kubeconfig, context and unrelated resources stay intact.
 `OCC_K3D_CONTAINER_ENGINE` selects `docker`/`podman`; `OCC_K3D_STATE_DIR` selects its directory.
 See [local k3d image upgrades](../guides/deploy/local-k3d-image-upgrade.md).
@@ -184,20 +182,20 @@ Redeploy each Agent to pick up a replacement.
 
 The suite covers Default user deployment, startup failures with and without
 plugins, and Skill uploads (requires local `zip`). It skips unless selected,
-then fails on missing prerequisites. It runs without Helm. Keep credentials
-out of logs and shell history. Test private workspace access in the
+then fails on missing prerequisites, and runs without Helm. Keep credentials
+out of logs and shell history; test private workspace access in the
 [gateway routing suite](#private-gateway-routing).
 
 For custom provider and image settings see the test's
 [source](../../tests/integration/harness-topology-k3d-real.test.mjs) and
 [network setup](../reference/drivers/kubernetes-compute/networking-and-isolation.md#networking).
-Transcript persistence requires a runtime with SQLite transcripts. A version
+Transcript persistence requires a runtime with SQLite transcripts; a version
 number alone does not establish storage support.
 
-Gateway and Harness resources use separate managed namespaces. Default fixture
-placement does not prove production node-pool isolation. Use the separate
+Gateway and Harness resources use separate managed namespaces, but default fixture
+placement does not prove production node-pool isolation; the separate
 [Slack](slack.md) and [observability](local.md#kubernetes-observability-acceptance)
-suites for those outcomes.
+suites cover those outcomes.
 
 ## Keycloak OIDC tests
 
@@ -250,10 +248,9 @@ preparation and remove it afterward:
 echo '127.0.0.1 keycloak.oce.localhost keycloak.oce.test' | sudo tee -a /etc/hosts
 ```
 
-Resolve both names to `127.0.0.1`, optionally also `::1`, with no nonloopback
-answers. Readiness uses IPv4 to match Docker. For preparation errors, check the named step: image pull,
-port availability, placeholders, hosts resolution, or the printed Keycloak log
-for readiness errors.
+Resolve both names to `127.0.0.1` (optionally `::1`) with no nonloopback answers; readiness
+uses IPv4 to match Docker. For preparation errors, check the named step: image pull, port
+availability, placeholders, hosts resolution, or the Keycloak log.
 
 ### Keycloak local launcher coverage
 
@@ -344,9 +341,9 @@ In a [private environment file](README.md#requirements-and-credentials), set:
 - `OPENAI_API_KEY`: existing authorized credential; optionally set
   `OCC_TEST_OPENAI_MODEL` (default `gpt-6-astra`).
 
-Teardown requests Helm uninstall and asynchronous namespace deletion, suppressing errors. Verify resource removal.
-`OCC_TEST_PRODUCTION_TUI_KEEP=1` retains the setup for rehearsal with
-`attach.sh` and `proof.json`. Require a completed run for proof.
+Teardown requests Helm uninstall and asynchronous namespace deletion, suppressing
+errors; verify resource removal. `OCC_TEST_PRODUCTION_TUI_KEEP=1` retains the setup
+for rehearsal with `attach.sh` and `proof.json`; a completed run is required for proof.
 
 ### Run the production TUI suite
 
@@ -377,8 +374,8 @@ credential delivery. Re-run it against current images before claiming acceptance
 
 Use two disposable k3d clusters with Kubernetes 1.35 or later, distinct Pod and
 Service CIDRs, enforcing NetworkPolicies, and loopback kubeconfigs. Select an
-existing disposable Linux VM through its Docker context. Do not change the
-default Docker context or kubeconfig. Use unused names and ports:
+existing disposable Linux VM through its Docker context; keep the default Docker
+context and kubeconfig unchanged. Use unused names and ports:
 
 ```sh
 umask 077
@@ -415,21 +412,21 @@ kubectl --kubeconfig "$OCE_TEST_DIR/dp.kubeconfig" label \
 ```
 
 Keep the private kubeconfigs out of Git and runtime images. Install Envoy Gateway
-in both clusters and cert-manager in the control plane (CP). Provide independent
-RWO Gateway storage in CP and Harness storage in the execution cluster (DP).
-Import approved immutable images and install the Codex seccomp profile on DP.
+in both clusters, cert-manager in the control plane (CP), independent RWO Gateway
+storage in CP and Harness storage in the execution cluster (DP), approved
+immutable images, and the Codex seccomp profile on DP.
 
 After CoreDNS installs, place `coredns.yaml.skip` under
-`/var/lib/rancher/k3s/server/manifests/` on each owned test node to retain local
-DNS settings across restarts. This is fixture setup, not production DNS setup.
+`/var/lib/rancher/k3s/server/manifests/` on each owned test node; this retains
+local DNS settings across restarts and is fixture setup, not production DNS setup.
 
 ### Configure the network and credentials
 
-All cross-cluster traffic uses verified HTTPS. Set reachable DNS names,
-certificates, observed CIDRs, and cluster API access. Do not use cluster-local
-`.svc` addresses across clusters. CP API and worker use separate scoped DP
-kubeconfigs; Gateway uses the exact-Agent transport token to reach the Harness,
-and the workspace node uses its node-only identity to reach Gateway.
+All cross-cluster traffic uses verified HTTPS; never use cluster-local `.svc`
+addresses across clusters. Set reachable DNS names, certificates, observed
+CIDRs, and cluster API access. CP API and worker use separate scoped DP
+kubeconfigs; Gateway reaches the Harness with the exact-Agent transport token,
+and the workspace node reaches Gateway with its node-only identity.
 
 Create a DP TLS Secret and install `deploy/helm/openclaw-execution` with
 `routing.hostname`, `gatewayClassName`, `tlsSecretName`, and

@@ -206,6 +206,8 @@ ConfigMap-mounted gateway is Running and Ready.
   `node --test tests/integration/kubernetes-compute-real.test.ts`,
   `node --test tests/integration/kubernetes-compute-provisioning-real.test.mjs` and
   `node --test tests/integration/kubernetes-compute-driver-real.test.ts`.
+  The compute suite's native mode needs the private gateway routing prerequisites:
+  [Run the compute suite natively](../testing/compute-native.md).
 
 ## Related docs
 

@@ -21,7 +21,13 @@ export const kubernetesContext = process.env.OCC_TEST_KUBERNETES_CONTEXT;
 export const fixtureImage = process.env.OCC_TEST_KUBERNETES_IMAGE;
 export const runtimeImage = process.env.OCC_TEST_KUBERNETES_RUNTIME_IMAGE;
 export const databaseUrl = process.env.OCC_TEST_DATABASE_URL;
-export const requested = [kubeconfigPath, kubernetesContext, fixtureImage].some(Boolean);
+// A selected runtime image is an explicit request too: setting OCC_TEST_KUBERNETES_RUNTIME_IMAGE
+// selects the suites, so they never skip silently. The database stays its own precondition:
+// requiresKubernetesAndPostgres still skips, naming OCC_TEST_DATABASE_URL, when it is unset;
+// every CI lane running these suites prepares the database.
+export const requested = [kubeconfigPath, kubernetesContext, fixtureImage, runtimeImage].some(
+  Boolean,
+);
 export const requiresKubernetes = {
   skip: requested
     ? false
@@ -236,6 +242,21 @@ export function revisionName(candidate) {
   return `${agentName(candidate.agentId)}-rev-${hash(candidate.id)}`;
 }
 
+function fixtureNetwork() {
+  return {
+    dns: { namespace: "kube-system", podLabels: { "k8s-app": "kube-dns" } },
+    gatewayPort: 8080,
+    gatewayTrustedProxyCidrs: ["127.0.0.1/32"],
+    gatewayClients: [
+      { namespace: "default", podLabels: { "app.kubernetes.io/name": "platform-probe" } },
+    ],
+  };
+}
+
+/**
+ * @param {Partial<import("../../apps/controller/src/drivers/compute/kubernetes/index.ts").KubernetesComputeDriverOptions>} [overrides]
+ * @returns {import("../../apps/controller/src/drivers/compute/kubernetes/index.ts").KubernetesComputeDriverOptions}
+ */
 export function fixtureComputeConfiguration(overrides = {}) {
   const workloadResources = {
     requests: { cpu: "25m", memory: "48Mi" },
@@ -258,20 +279,41 @@ export function fixtureComputeConfiguration(overrides = {}) {
         containerDefaults: workloadResources,
       },
     },
-    network: {
-      dns: { namespace: "kube-system", podLabels: { "k8s-app": "kube-dns" } },
-      gatewayPort: 8080,
-      gatewayTrustedProxyCidrs: ["127.0.0.1/32"],
-      gatewayClients: [
-        { namespace: "default", podLabels: { "app.kubernetes.io/name": "platform-probe" } },
-      ],
-    },
+    network: fixtureNetwork(),
     servicePrincipalCredentials: {
       mode: "projectedServiceAccountToken",
       audience: "openclaw-enterprise",
       expirationSeconds: 3_600,
     },
     ...overrides,
+  };
+}
+
+/**
+ * Native runtime mode routes every dedicated Agent through a real Envoy Gateway. Builds the
+ * routed overrides for `fixtureComputeConfiguration`: the routing plan, the trusted proxy CIDRs
+ * the Gateway admits, and no `gatewayClients` (a routed Installation admits the routed Gateway,
+ * not static peers). The strip lives here, keyed on the routing plan, so the native test
+ * branch, the sibling native suite and the conformance case cannot diverge.
+ *
+ * @param {{ routing: import("../../apps/controller/src/drivers/compute/kubernetes/index.ts").KubernetesGatewayRoutingOptions, trustedProxyCidrs: readonly string[] }} plan
+ * @returns {Partial<import("../../apps/controller/src/drivers/compute/kubernetes/index.ts").KubernetesComputeDriverOptions>}
+ */
+export function nativeRoutedComputeOverrides({ routing, trustedProxyCidrs } = {}) {
+  assert.ok(
+    routing !== undefined,
+    "native routed Compute configuration requires a Gateway routing plan",
+  );
+  assert.ok(
+    Array.isArray(trustedProxyCidrs) && trustedProxyCidrs.length > 0,
+    "native routed Compute configuration requires the Gateway's trusted proxy CIDRs",
+  );
+  const network = fixtureNetwork();
+  // A routed Installation admits the routed Gateway, not static gateway clients.
+  delete network.gatewayClients;
+  return {
+    gatewayRouting: routing,
+    network: { ...network, gatewayTrustedProxyCidrs: [...trustedProxyCidrs] },
   };
 }
 

@@ -1082,6 +1082,7 @@
               "testing/docker",
               "testing/ssh",
               "testing/kubernetes",
+              "testing/compute-native",
               "testing/harness-restart-recovery",
               "testing/native-agent-browser",
               "testing/populated-controller-return",

@@ -40,6 +40,15 @@ import {
   options,
   routedOptions,
 } from "../helpers/kubernetes-routed-scenarios.mjs";
+import {
+  expectedGatewayDocument,
+  type GatewayDocumentOptions,
+  type GatewaySnapshot,
+} from "../helpers/kubernetes-compute-observations.ts";
+import {
+  fixtureComputeConfiguration,
+  nativeRoutedComputeOverrides,
+} from "../helpers/kubernetes-compute-real.mjs";
 import { OPENCLAW_CONFIG_ENVIRONMENT_COMMIT } from "../../apps/controller/src/drivers/compute/kubernetes/openclaw-config-environment.ts";
 import { readOpenclawSource } from "../../scripts/lib/openclaw-source.ts";
 
@@ -1492,4 +1501,96 @@ export function preserveSlackReplyModesAndNativeOverrides() {
     const rendered = driver["kubernetesGatewayConfigurationDocument"](configuration);
     assert.deepEqual(rendered.channels, configuration.channels);
   }
+}
+
+// Every native-mode Configuration in the kubernetes-compute-real suite stores controlUi
+// disabled, so the assertion mirror's browser-delegation branch (usesWritableNativeAdminConfig
+// in tests/helpers/kubernetes-compute-observations.ts) never evaluates true on a run, and a
+// silent divergence from the driver render at the browser-delegation policy would go
+// unnoticed. This cluster-free comparison renders the mirror and the driver against the
+// same routed stored Configuration that enables the writable native admin UI.
+export function renderBrowserDelegationOnlyForWritableAdminConfiguration() {
+  const routing = {
+    hostname: "agents.example.internal",
+    gatewayName: "oce-agent-gateways",
+    gatewayNamespace: "openclaw-system",
+    envoyNamespace: "envoy-gateway-system",
+    endpointPort: 8443,
+  };
+  const trustedProxyCidrs = ["10.42.0.0/16"];
+  const runtime = { transportSecretPrefix: "transport", gatewayStorageClassName: "local-path" };
+  const routed = fixtureComputeConfiguration({
+    ...nativeRoutedComputeOverrides({ routing, trustedProxyCidrs }),
+    runtime,
+    // The fixture binds the loopback kubeconfig from the environment; nothing reads it here.
+    authentication: { mode: "inCluster" },
+    images: { gateway: "gateway:local", agent: "agent:local", requireImmutableDigest: false },
+  });
+  const documentOptions: GatewayDocumentOptions = {
+    network: routed.network,
+    runtime,
+    gatewayRouting: routing,
+  };
+  const documentFor = (controlUi: Record<string, unknown>): GatewaySnapshot => ({
+    id: "revision-cluster-free-1",
+    configurationId: "cfg_00000000-0000-4000-8000-000000000009",
+    configurationGeneration: 1,
+    gatewayManagedMode: true,
+    configuration: {
+      gateway: {
+        mode: "local",
+        bind: "lan",
+        controlUi,
+        auth: {
+          password: { source: "env", provider: "default", id: "OPENCLAW_GATEWAY_PASSWORD" },
+          mode: "trusted-proxy",
+          trustedProxy: { userHeader: "x-occ-identity", allowUsers: ["occ-workspace-files"] },
+          identityScopes: { "occ-workspace-files": ["operator.admin"] },
+        },
+      },
+      logging: { level: "info" },
+      agents: { defaults: { skipBootstrap: true, model: "openai/gpt-5" } },
+    },
+    harness: {
+      id: "openclaw",
+      version: "1.0.0",
+      mode: "dedicated",
+      overrides: {},
+      configuration: {},
+    },
+  });
+  const writable = documentFor({ enabled: true, allowedOrigins: ["https://agents.oce.localhost"] });
+  const readOnly = documentFor({ enabled: false });
+  const delegation = (document: Record<string, unknown>) =>
+    (document.gateway as { auth: { trustedProxy: Record<string, unknown> } }).auth.trustedProxy
+      .delegation;
+  const expectedWritable = expectedGatewayDocument(writable, documentOptions, {
+    agentId: "agent-cluster-free",
+    namespaceId: "ns_00000000-0000-4000-8000-000000000001",
+  });
+  assert.deepEqual(delegation(expectedWritable), {
+    credentialFile: "/var/run/openclaw/browser-delegation/browser-key",
+  });
+  // The driver's own render agrees on the delegation block the mirror exists to reproduce.
+  const driver = new KubernetesComputeDriver(routed);
+  const rendered = driver["kubernetesGatewayConfigurationDocument"](writable.configuration);
+  assert.deepEqual(delegation(rendered), delegation(expectedWritable));
+  assert.deepEqual(rendered, expectedWritable);
+  // A disabled control UI short-circuits the writable admin branch on both renders.
+  const expectedReadOnly = expectedGatewayDocument(readOnly, documentOptions, {
+    agentId: "agent-cluster-free",
+    namespaceId: "ns_00000000-0000-4000-8000-000000000001",
+  });
+  assert.equal(delegation(expectedReadOnly), undefined);
+  assert.equal(
+    delegation(driver["kubernetesGatewayConfigurationDocument"](readOnly.configuration)),
+    undefined,
+  );
+  // Without the routing plan the fixture admission applies and delegation never renders,
+  // even with the writable admin UI stored.
+  const fixtureDocument = expectedGatewayDocument(writable, undefined, {
+    agentId: "agent-cluster-free",
+    namespaceId: "ns_00000000-0000-4000-8000-000000000001",
+  });
+  assert.equal(delegation(fixtureDocument), undefined);
 }

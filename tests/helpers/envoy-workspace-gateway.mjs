@@ -128,10 +128,11 @@ export async function createEnvoyWorkspaceGatewayPlan(
     });
   }
   const gatewayClassName = `oce-workspace-files-${hash(platformNamespace)}`;
-  await ensureGatewayClass(helpers, gatewayClassName);
   // Envoy Gateway holds a finalizer on the class while a Gateway uses it, so a waiting delete
   // would block until the platform Namespace's Gateway is gone. That Namespace may be deleted
   // after this cleanup (finding 1711): request the deletion and let the finalizer complete it.
+  // Registered before the class is applied so a failed acceptance wait cannot strand the
+  // cluster-scoped GatewayClass; the kubectl call tolerates the never-created case.
   context.after(async () => {
     await helpers.kubectl(
       "delete",
@@ -141,6 +142,7 @@ export async function createEnvoyWorkspaceGatewayPlan(
       "--wait=false",
     );
   });
+  await ensureGatewayClass(helpers, gatewayClassName);
   const gatewayRoutingManifests = await renderGatewayRoutingManifests({
     releaseName: gatewayReleaseName,
     releaseNamespace: platformNamespace,

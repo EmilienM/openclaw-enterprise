@@ -1,6 +1,9 @@
 import { channelEgressOptions } from "../helpers/channel-egress.ts";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { access, constants, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
@@ -8,6 +11,7 @@ import type { Static } from "typebox";
 import type { KubernetesComputeDriverOptions } from "../../apps/controller/src/drivers/compute/kubernetes/index.ts";
 import type { PostgresDevelopmentConfig } from "../../apps/controller/src/composition/development-postgres.ts";
 import { createKubernetesClientConfiguration } from "../../apps/controller/src/drivers/kubernetes/client.ts";
+import { IMMUTABLE_IMAGE_DIGEST } from "../../apps/controller/src/drivers/compute/kubernetes/replacement-runtime.ts";
 import {
   WORKSPACE_DEFAULTS_ID,
   type AgentDeploymentDiagnosticsResponse,
@@ -36,7 +40,13 @@ import {
 } from "../../packages/contracts/src/index.ts";
 import { ensureDevelopmentBootstrap } from "../helpers/bootstrap-installation.mjs";
 import { gatewayStartupDigestCommand } from "../helpers/gateway-startup-digest.ts";
-import { inlineProbeCommand } from "../helpers/kubernetes-real.ts";
+import { defaultAgentModel } from "../../apps/controller/src/console/agents/starter-model.mts";
+import { inlineProbeCommand, createRealKubernetesFixture } from "../helpers/kubernetes-real.ts";
+import {
+  ensureEnvoyGatewayControllers,
+  createEnvoyWorkspaceGatewayPlan,
+} from "../helpers/envoy-workspace-gateway.mjs";
+import { startWorkspaceGatewayHostRelay } from "../helpers/workspace-gateway-host-relay.ts";
 import { topologyModelBindings } from "../helpers/topology-launch-configuration.ts";
 import { createInstallationDriverConfiguration } from "../helpers/installation-driver-configuration.ts";
 import {
@@ -61,6 +71,7 @@ import {
   harnessWorkspaceClaimName,
   revisionName,
   fixtureComputeConfiguration as createComputeConfiguration,
+  nativeRoutedComputeOverrides,
   deleteNamespaces,
 } from "../helpers/kubernetes-compute-real.mjs";
 import {
@@ -74,6 +85,7 @@ import {
   assertRetainedHarnessWorkspaceClaim,
   assertAgentServiceEndpointCount,
 } from "../helpers/kubernetes-compute-observations.ts";
+import { withBoundedTeardown } from "../helpers/bounded-teardown.ts";
 
 type KubernetesSdk = Awaited<ReturnType<typeof createKubernetesClientConfiguration>>["sdk"];
 type ObjectMetadata = InstanceType<KubernetesSdk["V1ObjectMeta"]> & { name: string; uid: string };
@@ -183,6 +195,17 @@ test(
     ]);
 
     const observerPool = new pg.Pool({ connectionString: databaseUrl, max: 6 });
+    // Registered right after creation so a failed native prepare cannot leave idle pg clients
+    // holding the process until the idle timeout. Single ownership: lifecycleTeardown no longer
+    // ends the pool. pg Pool.end() twice is undefined, so the guard keeps this idempotent.
+    let observerPoolEnded = false;
+    withBoundedTeardown(context).after(async () => {
+      if (observerPoolEnded) {
+        return;
+      }
+      observerPoolEnded = true;
+      await observerPool.end();
+    });
     const state = new PostgresPlatformState(observerPool);
     const previous = await state.loadInstallation();
     if (previous !== undefined) {
@@ -206,13 +229,362 @@ test(
       assert.ok(name, "Kubernetes must report a node for the runtime Gateway");
       return name;
     }
+    const installationSecretNamespace = `oce-api-secrets-${hash(randomUUID())}`;
+    // Cleaned up as the setup proceeds. Registered through the shared bounded teardown
+    // before the fallible native setup runs, so a failed prepare cannot skip the primary
+    // teardown, and one failed cleanup does not stop the rest (node:test stops raw
+    // after-hooks at the first failure, finding 1711).
+    const namespaceIds: string[] = [];
+    // Ids of the native model Credential Sources created below. The primary teardown owns
+    // erasing their backing Secrets (the last copy of the authorized key) when retirement
+    // did not run; ids are recorded at creation so no teardown registration step can race
+    // the Source POST. Empty in fixture mode and before the first native Source POST.
+    const nativeModelSourceIds: string[] = [];
+    // The authorized model key, captured in prepareNativeGateway right after the prerequisite
+    // assert and before any Source POST can run. The primary teardown's content-match erase
+    // uses it to find a backing Secret stranded by a half-failed Source creation; it is never
+    // read before prepare runs, and fixture mode leaves it unset.
+    let nativeModelKey: string | undefined;
+    const placements = new Map<string, string>();
+    function placementOf(namespaceId: string): string {
+      const placement = placements.get(namespaceId);
+      assert.ok(placement, `Namespace ${namespaceId} must have a recorded placement`);
+      return placement;
+    }
+    const existingName = `oce-api-existing-${hash(randomUUID())}`;
+    const lifecycle: {
+      app?: Awaited<ReturnType<typeof composePostgresDevelopment>>;
+      worker?: ReturnType<typeof createControllerWorker>;
+      workerPool?: InstanceType<typeof pg.Pool>;
+    } = {};
+    let sourcesRetired = true;
+    // Native runtime mode runs the real Gateway chain (Envoy Gateway, cert-manager, a private
+    // CA, a per-run Gateway and an in-cluster relay) that dedicated native Harnesses are
+    // admitted and deployed through. The prerequisites are the private gateway routing ones
+    // documented in docs/testing/kubernetes.md ("Run the compute suite natively"); fixture
+    // mode (no runtime image) does not install any of it.
+    // The platform namespace (native mode) is tracked here so the primary teardown removes it
+    // after the placements on the success path; a failed prepare removes it inline before
+    // rethrowing.
+    let nativePlatformNamespace: string | undefined;
+    async function primaryTeardown() {
+      const failures: unknown[] = [];
+      const cleanup = async (operation: () => Promise<unknown>) => {
+        try {
+          await operation();
+        } catch (error) {
+          failures.push(error);
+        }
+      };
+      await cleanup(() =>
+        deleteNamespaces(
+          ...new Set([
+            existingName,
+            ...(sourcesRetired ? [installationSecretNamespace] : []),
+            ...placements.values(),
+            ...namespaceIds.map(kubernetesNamespaceName),
+          ]),
+        ),
+      );
+      if (nativePlatformNamespace !== undefined) {
+        // The platform namespace carries the routed Gateway, its CA, the relay Pod and the
+        // enrollment api key Secret. Request its deletion after the placements so the routed
+        // chain unwinds before its control plane; the request is non-waiting like the rest.
+        await cleanup(() => deleteNamespaces(nativePlatformNamespace!));
+      }
+      // After the namespace deletions: erase any native model backing Secret the
+      // retirement path did not already remove. Runs only in native mode, where
+      // prepareNativeGateway captured the key; fixture mode skips it. Two passes over the
+      // private store: the annotation match names the reviewed Source Secrets, and the
+      // content match covers a half-failed Source POST, where the backing Secret is written
+      // before the transaction binds the grant, so a non-201 can strand a Secret carrying
+      // the live key that no caller can name (nativeModelSourceIds only records 201
+      // successes). On the success path retirement already removed these Secrets and the
+      // passes find nothing. The private store Namespace is deliberately preserved when
+      // sources have not settled, so this best-effort block is the only guaranteed hook.
+      if (nativeModelKey !== undefined) {
+        const listPrivateStoreSecrets = async (): Promise<
+          (ListedObject & { data?: Record<string, string> })[]
+        > => {
+          try {
+            return await resources("secrets", installationSecretNamespace);
+          } catch (error) {
+            // A terminating private store Namespace answers NotFound; nothing left to erase.
+            const detail = (error as { stderr?: string }).stderr ?? String(error);
+            if (/NotFound|not found/i.test(detail)) {
+              return [];
+            }
+            throw error;
+          }
+        };
+        const eraseBackingSecret = (name: string) =>
+          cleanup(() =>
+            kubectl(
+              "delete",
+              "secret",
+              name,
+              "--namespace",
+              installationSecretNamespace,
+              "--ignore-not-found=true",
+              "--wait=false",
+            ),
+          );
+        let privateStoreSecrets: (ListedObject & { data?: Record<string, string> })[] = [];
+        await cleanup(async () => {
+          privateStoreSecrets = await listPrivateStoreSecrets();
+        });
+        for (const secret of privateStoreSecrets) {
+          const annotation = secret.metadata.annotations?.["openclaw.dev/private-secret-id"];
+          if (
+            typeof annotation !== "string" ||
+            !nativeModelSourceIds.some((id) => annotation.includes(JSON.stringify(id)))
+          ) {
+            continue;
+          }
+          await eraseBackingSecret(secret.metadata.name);
+        }
+        // The content pass matches the key itself, not the recorded ids. It exists for the
+        // half-failed Source POST, but it also re-erases the success-path backing Secrets
+        // (no-ops under --ignore-not-found) and any untracked Secret carrying the key. The
+        // annotation pass stays because it names intent for the reviewed Sources.
+        let keyCarrying: (ListedObject & { data?: Record<string, string> })[] = [];
+        await cleanup(async () => {
+          keyCarrying = await listPrivateStoreSecrets();
+        });
+        for (const secret of keyCarrying) {
+          const encoded = secret.data?.value;
+          if (typeof encoded !== "string") {
+            continue;
+          }
+          // Best-effort base64 decode; Node ignores malformed bytes, and a mismatch simply
+          // is not the key. Retired Secrets hold a tombstone value that never matches.
+          if (Buffer.from(encoded, "base64").toString("utf8") !== nativeModelKey) {
+            continue;
+          }
+          await eraseBackingSecret(secret.metadata.name);
+        }
+      }
+      if (!sourcesRetired) {
+        failures.push(
+          new Error(
+            `Source cleanup did not settle; preserve private store Namespace ${installationSecretNamespace} and reset the disposable test database before reuse.`,
+          ),
+        );
+      }
+      if (failures.length === 1) {
+        throw failures[0];
+      }
+      if (failures.length > 1) {
+        throw new AggregateError(failures, "Kubernetes compute fixture teardown failed.");
+      }
+    }
+    withBoundedTeardown(context).after(primaryTeardown);
+    async function prepareNativeGateway() {
+      const selectedImage = runtimeImage;
+      assert.ok(
+        selectedImage,
+        "the native runtime mode requires OCC_TEST_KUBERNETES_RUNTIME_IMAGE",
+      );
+      // The relay pod runs this reference, so it must satisfy the same digest rule the
+      // driver enforces at construction; refuse an unpinned or mistagged image before any
+      // routing resource exists.
+      if (!IMMUTABLE_IMAGE_DIGEST.test(selectedImage)) {
+        throw new Error(
+          'OCC_TEST_KUBERNETES_RUNTIME_IMAGE must reference the runtime image by immutable SHA-256 digest (repository@sha256:<64 hex>), as required by the native runtime mode. See "Run the compute suite natively" in docs/testing/compute-native.md.',
+        );
+      }
+      // The real runtime image authenticates the selected model at Gateway startup, so native
+      // mode needs an authorized provider credential; a fixture value is refused there and
+      // every deployment would converge to RUNTIME_AUTHENTICATION_FAILED.
+      const modelKey = process.env.OPENAI_API_KEY;
+      const providerModel = (process.env.OCC_TEST_OPENAI_MODEL ?? defaultAgentModel).replace(
+        /^(?:openai|codex)\//,
+        "",
+      );
+      const missing = [
+        ["OCC_TEST_ENVOY_GATEWAY_NAMESPACE", process.env.OCC_TEST_ENVOY_GATEWAY_NAMESPACE],
+        ["OCC_TEST_CERT_MANAGER_NAMESPACE", process.env.OCC_TEST_CERT_MANAGER_NAMESPACE],
+        ["OCC_TEST_GATEWAY_CA_CERT_PATH", process.env.OCC_TEST_GATEWAY_CA_CERT_PATH],
+        ["OCC_TEST_GATEWAY_CA_KEY_PATH", process.env.OCC_TEST_GATEWAY_CA_KEY_PATH],
+        ["NODE_EXTRA_CA_CERTS", process.env.NODE_EXTRA_CA_CERTS],
+        ["OPENAI_API_KEY", modelKey],
+      ]
+        .filter((entry) => entry[1] === undefined || entry[1].trim() === "")
+        .map(([name]) => name);
+      // A dangling CA path must fail here, not later with a raw ENOENT once the platform
+      // Namespace exists.
+      for (const [name, path] of [
+        ["OCC_TEST_GATEWAY_CA_CERT_PATH", process.env.OCC_TEST_GATEWAY_CA_CERT_PATH],
+        ["OCC_TEST_GATEWAY_CA_KEY_PATH", process.env.OCC_TEST_GATEWAY_CA_KEY_PATH],
+        ["NODE_EXTRA_CA_CERTS", process.env.NODE_EXTRA_CA_CERTS],
+      ] as const) {
+        if (path === undefined || path.trim() === "") {
+          continue;
+        }
+        try {
+          await access(path, constants.R_OK);
+        } catch {
+          missing.push(name);
+        }
+      }
+      // A readable but empty or wrong-format NODE_EXTRA_CA_CERTS bundle fails later as a
+      // misleading relay TLS timeout; this is a one-pass text scan for a certificate block,
+      // not an X509 parse.
+      const nodeCaCerts = process.env.NODE_EXTRA_CA_CERTS;
+      if (
+        nodeCaCerts !== undefined &&
+        nodeCaCerts.trim() !== "" &&
+        !missing.includes("NODE_EXTRA_CA_CERTS")
+      ) {
+        let bundle = "";
+        try {
+          bundle = await readFile(nodeCaCerts, "utf8");
+        } catch {
+          // Unreadable since the access check above; named as missing below.
+        }
+        if (!bundle.includes("-----BEGIN CERTIFICATE-----")) {
+          missing.push("NODE_EXTRA_CA_CERTS");
+        }
+      }
+      assert.equal(
+        missing.length,
+        0,
+        `the native runtime mode requires the private gateway routing prerequisites and an authorized model credential; missing: ${missing.join(", ")}. See "Run the compute suite natively" in docs/testing/kubernetes.md.`,
+      );
+      // The prerequisite check above guarantees the credential; assert the bare value so
+      // the field below carries a string.
+      assert.ok(modelKey, "OPENAI_API_KEY is required in native runtime mode");
+      // Capture the key for the primary teardown's content-match erase before any Source
+      // POST can strand its backing Secret.
+      nativeModelKey = modelKey;
+      // The file loader requires an absolute path, so normalize the (existing, readable)
+      // certificate once here; a relative path would fail after the routed chain is up.
+      const caCertEnv = process.env.OCC_TEST_GATEWAY_CA_CERT_PATH;
+      assert.ok(caCertEnv, "OCC_TEST_GATEWAY_CA_CERT_PATH is required in native runtime mode");
+      const caCertPath = resolve(caCertEnv);
+      const fixture = createRealKubernetesFixture({
+        kubeconfigPath,
+        kubernetesContext,
+        databaseUrl,
+      });
+      // The controllers verify instead of installing; the documented procedure installs them.
+      await ensureEnvoyGatewayControllers({ kubectl: fixture.kubectl, waitFor: fixture.waitFor });
+      const platformNamespace = `oce-gateways-${hash(randomUUID())}`;
+      nativePlatformNamespace = platformNamespace;
+      // The Gateway plan renders the Gateway, policies and the relay pod into this namespace.
+      // The test cleanup removes it after the placements are gone.
+      await fixture.kubectl("create", "namespace", platformNamespace);
+      try {
+        const plan = await createEnvoyWorkspaceGatewayPlan(
+          context,
+          { platformNamespace },
+          {
+            kubectl: fixture.kubectl,
+            resource: fixture.resource,
+            resources: fixture.resources,
+            waitFor: fixture.waitFor,
+            startPortForwardTarget: fixture.startPortForwardTarget,
+            applyManifest: fixture.applyManifest,
+          },
+        );
+        // The host-run API and worker reach the private Gateway through an in-cluster relay Pod
+        // and a loopback port-forward; the in-process DNS override covers the worker's
+        // enrollment. No hosts-file entry and no published port is involved.
+        const endpointPort = await startWorkspaceGatewayHostRelay(context, plan, {
+          kubectl: fixture.kubectl,
+          resources: fixture.resources,
+          waitFor: fixture.waitFor,
+          startPortForwardTarget: fixture.startPortForwardTarget,
+          gatewayImage: selectedImage,
+        });
+        // The api key stays test-internal: each loader reads it from a private file.
+        const keyDirectory = await mkdtemp(join(tmpdir(), "openclaw-gateway-api-key-"));
+        withBoundedTeardown(context).after(async () => {
+          await rm(keyDirectory, { recursive: true, force: true });
+        });
+        const apiKeyPath = join(keyDirectory, "gateway-api-key");
+        await writeFile(apiKeyPath, plan.apiKey, { mode: 0o600 });
+        const { gatewayAuth } = plan.nativeOptions;
+        const trustedProxies: string[] = gatewayAuth.trustedProxies;
+        assert.ok(
+          Array.isArray(trustedProxies) &&
+            trustedProxies.length > 0 &&
+            trustedProxies.every((cidr) => typeof cidr === "string" && cidr.trim().length > 0),
+          "the Gateway must supply trusted proxy CIDRs",
+        );
+        return {
+          apiKeyPath,
+          caCertPath,
+          routing: { ...plan.routing, endpointPort },
+          trustedProxyCidrs: trustedProxies,
+          runtimeImage: selectedImage,
+          modelKey,
+          providerModel,
+        };
+      } catch (error) {
+        // A failed prepare must not strand the per-run platform Namespace: request its
+        // deletion best-effort, then let the original error surface. The primary teardown
+        // deletes the Namespace after the placements on the success path.
+        try {
+          await fixture.kubectl(
+            "delete",
+            "namespace",
+            platformNamespace,
+            "--ignore-not-found=true",
+            "--wait=false",
+          );
+        } catch {
+          // Best-effort: the original error matters more than the cleanup failure.
+        }
+        throw error;
+      }
+    }
+    const nativeGateway = runtimeImage === undefined ? undefined : await prepareNativeGateway();
+    // Stop the host-run API and worker before the relay and plan cleanups unwind the routed
+    // chain: the worker polls on a short interval and logs spurious Gateway enrollment failures
+    // once its route disappears. Registered after the prepare so the bounded drain (newest
+    // first) runs it ahead of those cleanups and of the namespace deletions; every step is
+    // attempted even after one fails.
+    async function lifecycleTeardown() {
+      const failures: unknown[] = [];
+      const cleanup = async (operation: () => Promise<unknown>) => {
+        try {
+          await operation();
+        } catch (error) {
+          failures.push(error);
+        }
+      };
+      await cleanup(async () => {
+        if (lifecycle.worker !== undefined) {
+          await lifecycle.worker.stop();
+        } else if (lifecycle.workerPool !== undefined) {
+          await lifecycle.workerPool.end();
+        }
+      });
+      await cleanup(async () => {
+        if (lifecycle.app !== undefined) {
+          await lifecycle.app.close();
+        }
+      });
+      if (failures.length === 1) {
+        throw failures[0];
+      }
+      if (failures.length > 1) {
+        throw new AggregateError(failures, "Kubernetes compute lifecycle teardown failed.");
+      }
+    }
+    withBoundedTeardown(context).after(lifecycleTeardown);
     const computeConfiguration = fixtureComputeConfiguration(
-      runtimeImage === undefined
+      nativeGateway === undefined
         ? {}
         : {
+            ...nativeRoutedComputeOverrides({
+              routing: nativeGateway.routing,
+              trustedProxyCidrs: nativeGateway.trustedProxyCidrs,
+            }),
             images: {
-              gateway: runtimeImage,
-              agent: runtimeImage,
+              gateway: nativeGateway.runtimeImage,
+              agent: nativeGateway.runtimeImage,
               requireImmutableDigest: true,
             },
             resources: {
@@ -278,7 +650,6 @@ test(
         },
       },
     };
-    const installationSecretNamespace = `oce-api-secrets-${hash(randomUUID())}`;
     // Each API and worker process installs its own token issuers, including after a failed start.
     // A process started with other trusted proxy CIDRs stands for a controller restarted
     // after an administrator changed that Installation setting.
@@ -287,7 +658,16 @@ test(
       const network = compute.configuration.network;
       const drivers = await loadInstallationConfiguration({
         mode: "development",
-        environment: { OCC_INSTALLATION_SECRET_NAMESPACE: installationSecretNamespace },
+        environment: {
+          OCC_INSTALLATION_SECRET_NAMESPACE: installationSecretNamespace,
+          ...(nativeGateway === undefined
+            ? {}
+            : {
+                // The enrollment api key and the Gateway CA bundle stay test-internal files.
+                OCC_GATEWAY_API_KEY_PATH: nativeGateway.apiKeyPath,
+                OCC_GATEWAY_CA_PATH: nativeGateway.caCertPath,
+              }),
+        },
         startupConfiguration: {
           configuration: {
             ...configuration,
@@ -317,44 +697,6 @@ test(
       email: "admin-kubernetes-integration@example.test",
       password: "kubernetes-integration-admin-password",
     };
-    const namespaceIds: string[] = [];
-    const placements = new Map<string, string>();
-    function placementOf(namespaceId: string): string {
-      const placement = placements.get(namespaceId);
-      assert.ok(placement, `Namespace ${namespaceId} must have a recorded placement`);
-      return placement;
-    }
-    const existingName = `oce-api-existing-${hash(randomUUID())}`;
-    const lifecycle: {
-      app?: Awaited<ReturnType<typeof composePostgresDevelopment>>;
-      worker?: ReturnType<typeof createControllerWorker>;
-      workerPool?: InstanceType<typeof pg.Pool>;
-    } = {};
-    let sourcesRetired = true;
-    context.after(async () => {
-      if (lifecycle.worker !== undefined) {
-        await lifecycle.worker.stop();
-      } else if (lifecycle.workerPool !== undefined) {
-        await lifecycle.workerPool.end();
-      }
-      if (lifecycle.app !== undefined) {
-        await lifecycle.app.close();
-      }
-      await observerPool.end();
-      await deleteNamespaces(
-        ...new Set([
-          existingName,
-          ...(sourcesRetired ? [installationSecretNamespace] : []),
-          ...placements.values(),
-          ...namespaceIds.map(kubernetesNamespaceName),
-        ]),
-      );
-      if (!sourcesRetired) {
-        throw new Error(
-          `Source cleanup did not settle; preserve private store Namespace ${installationSecretNamespace} and reset the disposable test database before reuse.`,
-        );
-      }
-    });
 
     const authSecret = "kubernetes-integration-auth-secret-32-bytes";
     const authBaseURL = "https://console.oce.localhost";
@@ -706,17 +1048,44 @@ test(
       options: { executionMode?: HarnessExecutionMode; gatewaySource?: boolean } = {},
     ): Promise<AgentWithCredentials> {
       const executionMode = options.executionMode ?? "dedicated";
-      const model = executionMode === "embedded" ? "openai/gpt-4.1" : "codex/gpt-4.1";
+      // The real runtime image authenticates the selected model at startup, so native mode
+      // registers the authorized credential and the model it covers; fixture mode never
+      // validates the fixture value.
+      const model =
+        nativeGateway === undefined
+          ? executionMode === "embedded"
+            ? "openai/gpt-4.1"
+            : "codex/gpt-4.1"
+          : `${executionMode === "embedded" ? "openai" : "codex"}/${nativeGateway.providerModel}`;
       const agentRuntime = executionMode === "embedded" ? "openclaw" : "codex";
-      const name = `${label} fixture model key`;
-      const value = `fixture-only-${randomUUID()}`;
+      const name =
+        nativeGateway === undefined ? `${label} fixture model key` : `${label} native model key`;
+      const value =
+        nativeGateway === undefined ? `fixture-only-${randomUUID()}` : nativeGateway.modelKey;
       const credential = await request<CredentialSourceResponse>(
         "POST",
         `/namespaces/${namespaceId}/credential-sources`,
         { name, type: "static", secret: value },
       );
-      assert.equal(credential.status, 201, JSON.stringify(credential.error));
+      assert.equal(
+        credential.status,
+        201,
+        nativeGateway === undefined
+          ? JSON.stringify(credential.error)
+          : "the credential-source request failed; the response may contain the model key",
+      );
       assert.ok(credential.data);
+      if (nativeGateway !== undefined) {
+        // Record the Source id for the primary teardown's best-effort erase of the backing
+        // Secret; no cluster call and no discovery here, so a failure cannot strand the key.
+        nativeModelSourceIds.push(credential.data.id);
+        // The authorized key must not appear in any response body.
+        assert.equal(
+          JSON.stringify(credential).includes(nativeGateway.modelKey),
+          false,
+          "the credential-source response must not expose the model key",
+        );
+      }
       const modelRef = credential.data.ref;
       let gatewaySource: CredentialSourceResponse["data"] | undefined;
       let gatewaySourceValue: string | undefined;
@@ -738,6 +1107,19 @@ test(
           controlUi: { enabled: false },
           auth: {
             password: { source: "env", provider: "default", id: "OPENCLAW_GATEWAY_PASSWORD" },
+            ...(nativeGateway === undefined
+              ? {}
+              : {
+                  // The routed Gateway admits only native trusted-proxy callers; the stored
+                  // Configuration adopts the shape the driver renders so the gateway responds
+                  // on the routed chain (the gateway_routing stage checks the rendered copy).
+                  mode: "trusted-proxy",
+                  trustedProxy: {
+                    userHeader: "x-occ-identity",
+                    allowUsers: ["occ-workspace-files"],
+                  },
+                  identityScopes: { "occ-workspace-files": ["operator.admin"] },
+                }),
           },
         },
         logging: { level: "info" },
@@ -775,12 +1157,18 @@ test(
           values: baseValues,
         },
       );
-      assert.equal(configuration.status, 201, JSON.stringify(configuration.error));
+      assert.equal(
+        configuration.status,
+        201,
+        nativeGateway === undefined
+          ? JSON.stringify(configuration.error)
+          : "the configuration request failed; the response may contain the model key",
+      );
       assert.ok(configuration.data);
       const created = await request<AgentResponse>("POST", `/namespaces/${namespaceId}/agents`, {
         name: `${label}-${randomUUID()}`,
         configurationId: configuration.data.id,
-        ...(runtimeImage === undefined
+        ...(nativeGateway === undefined
           ? { gatewayManagedMode: false }
           : {
               initialWorkspaceFiles: {
@@ -792,11 +1180,17 @@ test(
         executionMode,
         ...topologyModelBindings(modelRef.id),
       });
-      assert.equal(created.status, 201, JSON.stringify(created.error));
+      assert.equal(
+        created.status,
+        201,
+        nativeGateway === undefined
+          ? JSON.stringify(created.error)
+          : "the agent request failed; the response may contain the model key",
+      );
       assert.ok(created.data);
       assert.equal(typeof created.data.servicePrincipalId, "string");
       assert.notEqual(created.data.servicePrincipalId.trim(), "");
-      if (runtimeImage !== undefined) {
+      if (nativeGateway !== undefined) {
         initialWorkspaceFilesByAgent.set(created.data.id, {
           "USER.md": `Initial ${label} user directives\n`,
           "SOUL.md": "",
@@ -804,6 +1198,13 @@ test(
         assert.equal(
           JSON.stringify(created.data).includes(`Initial ${label} user directives`),
           false,
+        );
+      }
+      if (nativeGateway !== undefined) {
+        assert.equal(
+          JSON.stringify(created).includes(nativeGateway.modelKey),
+          false,
+          "the Agent response must not expose the model key",
         );
       }
       if (gatewaySource !== undefined) {
@@ -856,13 +1257,27 @@ test(
         `/namespaces/${namespaceId}/agents/${agentId}/deploy`,
         { development: true },
       );
-      assert.equal(result.status, 202, JSON.stringify(result.error));
+      assert.equal(
+        result.status,
+        202,
+        nativeGateway === undefined
+          ? JSON.stringify(result.error)
+          : "the deploy request failed; the response may contain the model key",
+      );
       assert.ok(result.data);
       assert.deepEqual(result.data.compute, {
         id: apiDrivers.computeDriver.id,
         implementation: apiDrivers.computeDriver.implementation,
       });
       assert.equal(Object.hasOwn(result.data, "servicePrincipalId"), false);
+      if (nativeGateway !== undefined) {
+        // The authorized key must not appear in any response body.
+        assert.equal(
+          JSON.stringify(result).includes(nativeGateway.modelKey),
+          false,
+          "the deploy response must not expose the model key",
+        );
+      }
       return result.data;
     }
 
@@ -870,6 +1285,25 @@ test(
       return waitFor(
         `Agent ${agentId} to activate revision ${revisionId}`,
         async () => {
+          // A permanent deployment failure never publishes the pointer, so polling only the
+          // pointer burns the whole budget and reports a pointer timeout that hides the
+          // recorded cause. Fail fast on the terminal status instead. A succeeded pointer
+          // that has not appeared keeps polling within the existing budget; no new wait is
+          // added for it.
+          const deployment = await request<AgentDeploymentStatusResponse>(
+            "GET",
+            `/namespaces/${namespaceId}/agents/${agentId}/deployments/${revisionId}`,
+          );
+          assert.equal(deployment.status, 200, JSON.stringify(deployment.error));
+          assert.ok(deployment.data);
+          if (deployment.data.status === "failed") {
+            const record = deployment.data.error;
+            throw new Error(
+              `deployment of revision ${revisionId} failed: ${record?.code ?? "UNKNOWN_FAILURE"}: ${
+                record?.message ?? "no reason recorded"
+              }${record?.data === undefined ? "" : `; evidence: ${JSON.stringify(record.data)}`}`,
+            );
+          }
           const current = await request<AgentResponse>(
             "GET",
             `/namespaces/${namespaceId}/agents/${agentId}`,
@@ -877,6 +1311,34 @@ test(
           assert.equal(current.status, 200);
           assert.ok(current.data);
           return current.data.activeRevisionId === revisionId ? current.data : undefined;
+        },
+        runtimeImage === undefined ? 120_000 : 240_000,
+      );
+    }
+    // The active pointer is published before activation finishes: with a configured runtime,
+    // activateRevisionWorkloads still does workspace delivery and routing verification after the
+    // pointer is set, so reading settled state right after waitForActive can meet a
+    // still-converging deployment. Fail fast on a terminal status instead of waiting it out.
+    async function waitForDeploymentSettled(
+      namespaceId: string,
+      agentId: string,
+      revisionId: string,
+    ) {
+      return waitFor(
+        `deployment of revision ${revisionId} to settle`,
+        async () => {
+          const observed = await request<AgentDeploymentStatusResponse>(
+            "GET",
+            `/namespaces/${namespaceId}/agents/${agentId}/deployments/${revisionId}`,
+          );
+          assert.equal(observed.status, 200, JSON.stringify(observed.error));
+          assert.ok(observed.data);
+          if (observed.data.status === "failed") {
+            throw new Error(
+              `deployment of revision ${revisionId} failed: ${JSON.stringify(observed.data.error)}`,
+            );
+          }
+          return observed.data.status === "succeeded" ? observed.data : undefined;
         },
         runtimeImage === undefined ? 120_000 : 240_000,
       );
@@ -955,10 +1417,24 @@ test(
           `/namespaces/${namespaceId}/agents/${agent.id}/runtime-credentials`,
           {},
         );
-        assert.equal(provisioned.status, 200, JSON.stringify(provisioned.error));
+        assert.equal(
+          provisioned.status,
+          200,
+          nativeGateway === undefined
+            ? JSON.stringify(provisioned.error)
+            : "the runtime-credentials request failed; the response may contain the model key",
+        );
         assert.deepEqual(provisioned.data, {
           transportConfigured: true,
         });
+        if (nativeGateway !== undefined) {
+          // The authorized key must not appear in any response body.
+          assert.equal(
+            JSON.stringify(provisioned).includes(nativeGateway.modelKey),
+            false,
+            "the runtime-credentials response must not expose the model key",
+          );
+        }
       }
     }
     const adoptedCredentialSecrets =
@@ -1019,8 +1495,9 @@ test(
         ] as const
       ).map(async ([namespaceId, agent, candidate, executionMode = "dedicated"]) => {
         await waitForActive(namespaceId, agent.id, candidate.id);
+        await waitForDeploymentSettled(namespaceId, agent.id, candidate.id);
         const placement = placementOf(namespaceId);
-        await assertReadyGateway(placement, agent.id, namespaceId, candidate);
+        await assertReadyGateway(placement, agent.id, namespaceId, candidate, computeConfiguration);
         const imagePath = `/namespaces/${namespaceId}/agents/${agent.id}/runtime-images`;
         const byContainer = (
           a: { workload: string; container: string },
@@ -1212,6 +1689,44 @@ test(
         }
       }),
     );
+
+    if (nativeGateway !== undefined) {
+      // The routed path is asserted, not just endured: the admitted revision's HTTPRoute
+      // attaches to the per-run Gateway, and the tenant placement carries the membership
+      // label the Gateway admits routes from.
+      const placement = placementOf(primaryNamespaceId);
+      const route = JSON.parse(
+        await runKubectlRead(
+          "get",
+          "httproute",
+          `gateway-${hash(first.id)}`,
+          "--namespace",
+          placement,
+          "-o",
+          "json",
+        ),
+      ) as {
+        metadata?: { annotations?: Record<string, string> };
+        spec?: { parentRefs?: { name?: string; sectionName?: string }[] };
+      };
+      assert.equal(
+        route.metadata?.annotations?.["openclaw.dev/agent-revision-id"],
+        admitted[0]?.id,
+        "the operator HTTPRoute must carry the admitted revision's annotation",
+      );
+      assert.ok(
+        (route.spec?.parentRefs ?? []).some(
+          (parent) => parent.name === nativeGateway.routing.gatewayName,
+        ),
+        "the operator HTTPRoute must attach to the routed Gateway",
+      );
+      const tenant = await resource("namespace", placement);
+      assert.equal(
+        tenant.metadata?.labels?.["openclaw-enterprise.io/gateway"],
+        hash(`${nativeGateway.routing.gatewayNamespace}/${nativeGateway.routing.gatewayName}`),
+        "the tenant placement must carry the routed Gateway membership label",
+      );
+    }
 
     // A Source update does not change the running Gateway. Revoke the exact Agent grant
     // after admission, then prove the Worker cannot stage or mutate a replacement Gateway.
@@ -1651,7 +2166,7 @@ test(
     }
 
     async function ownedComputeResources(namespaceName: string, agentId: string) {
-      const kinds = [
+      const coreKinds = [
         ["deployment", "deployments"],
         ["service", "services"],
         ["serviceaccount", "serviceaccounts"],
@@ -1660,6 +2175,21 @@ test(
         ["persistentvolumeclaim", "persistentvolumeclaims"],
         ["secret", "secrets"],
       ] as const;
+      // Native mode also publishes per-Agent Envoy routing artifacts in the placement: the
+      // operator HTTPRoute gateway-<hash(agentId)> (asserted in the routed-artifact block),
+      // and for a dedicated Agent its private node route gateway-<hash(agentId)>-node with
+      // a SecurityPolicy of the same name, as created/withdrawn by the driver
+      // (apps/controller/src/drivers/compute/kubernetes/index.ts, reconcileGatewayRoute and
+      // withdrawGatewayException). All carry the Agent id label, so the inventory picks
+      // them up; fixture mode publishes none of them.
+      const kinds =
+        runtimeImage === undefined
+          ? coreKinds
+          : ([
+              ...coreKinds,
+              ["httproute", "httproutes.gateway.networking.k8s.io"],
+              ["securitypolicy", "securitypolicies.gateway.envoyproxy.io"],
+            ] as const);
       const owned: { kind: (typeof kinds)[number][0]; name: string; namespace: string }[] = [];
       for (const [kind, plural] of kinds) {
         for (const object of await resources(plural, namespaceName)) {
@@ -1688,6 +2218,11 @@ test(
     if (runtimeImage !== undefined) {
       assert.ok(embeddedOwned.some(({ kind }) => kind === "networkpolicy"));
       assert.ok(embeddedOwned.some(({ kind }) => kind === "persistentvolumeclaim"));
+      assert.ok(
+        embeddedOwned.some(
+          ({ kind, name }) => kind === "httproute" && name === `gateway-${hash(embeddedDelete.id)}`,
+        ),
+      );
     }
     assert.ok(
       embeddedOwned.some(
@@ -1842,7 +2377,14 @@ test(
     const restarted = await deploy(adoptedNamespaceId, adoptedTenant.id);
     assert.notEqual(restarted.id, admitted[4].id);
     await waitForActive(adoptedNamespaceId, adoptedTenant.id, restarted.id);
-    await assertReadyGateway(existingName, adoptedTenant.id, adoptedNamespaceId, restarted);
+    await waitForDeploymentSettled(adoptedNamespaceId, adoptedTenant.id, restarted.id);
+    await assertReadyGateway(
+      existingName,
+      adoptedTenant.id,
+      adoptedNamespaceId,
+      restarted,
+      computeConfiguration,
+    );
     if (runtimeImage !== undefined) {
       await assertInitialWorkspace(
         adoptedNamespaceId,
@@ -1938,6 +2480,7 @@ test(
     const replacement = await deploy(primaryNamespaceId, first.id);
     worker = await startWorker();
     await waitForActive(primaryNamespaceId, first.id, replacement.id);
+    await waitForDeploymentSettled(primaryNamespaceId, first.id, replacement.id);
     for (const previous of legacyDnsPolicies) {
       const current = await resource("networkpolicy", "allow-dns", previous.metadata.namespace);
       const expected = structuredClone(previous.spec);
@@ -2126,6 +2669,7 @@ test(
       );
       const recovered = await deploy(primaryNamespaceId, first.id);
       await waitForActive(primaryNamespaceId, first.id, recovered.id);
+      await waitForDeploymentSettled(primaryNamespaceId, first.id, recovered.id);
       await assertHarnessWorkspaceClaim(
         placement,
         primaryNamespaceId,
@@ -2257,6 +2801,7 @@ test(
       // the changed setting, although the selected version was rendered from the earlier one.
       const afterChange = await deploy(primaryNamespaceId, first.id);
       await waitForActive(primaryNamespaceId, first.id, afterChange.id);
+      await waitForDeploymentSettled(primaryNamespaceId, first.id, afterChange.id);
       assert.deepEqual(
         trustedProxies(await resource("configmap", snapshotName(afterChange), placement)),
         changedCidrs,
@@ -2282,6 +2827,17 @@ test(
     if (runtimeImage !== undefined) {
       assert.ok(adoptedOwned.some(({ kind }) => kind === "networkpolicy"));
       assert.ok(adoptedOwned.some(({ kind }) => kind === "persistentvolumeclaim"));
+      assert.ok(
+        adoptedOwned.some(
+          ({ kind, name }) => kind === "httproute" && name === `gateway-${hash(adoptedTenant.id)}`,
+        ),
+      );
+      assert.ok(
+        adoptedOwned.some(
+          ({ kind, name }) =>
+            kind === "securitypolicy" && name === `gateway-${hash(adoptedTenant.id)}-node`,
+        ),
+      );
     }
     assert.ok(
       adoptedOwned.some(

@@ -180,6 +180,7 @@ import {
   refuseGatewayBreakersBeforeDedicatedCutover,
   rejectPluginEntryKeyVariants,
   rejectUnmanagedGatewayPasswordDuringPreparation,
+  renderBrowserDelegationOnlyForWritableAdminConfiguration,
   retainEarlierCodexPluginRuntimeConfigMap,
   validatePluginSecretInputs,
 } from "./kubernetes-gateway-configuration-cases.ts";
@@ -234,6 +235,8 @@ import {
   checkAdoptedSplitLayoutResolution,
   checkDedicatedHarnessPlacementAdmission,
   checkDedicatedRuntimeWorkspaceTransport,
+  checkNativeRoutedComputeAdmission,
+  checkNativeRoutedComputeOverridesGuards,
   checkExternalNamespaceOwnership,
   checkNamespaceNames,
   checkSharedTenantPreparationOwnership,
@@ -491,6 +494,20 @@ test(
 test(
   "deployment admission refuses a dedicated Harness the Installation cannot place",
   checkDedicatedHarnessPlacementAdmission,
+);
+
+// The native-runtime shape of the kubernetes-compute-real suite passes the same admission
+// path; the suite could not run in native mode until the routed shape landed.
+test(
+  "a dedicated Harness admits against the routed native fixture shape",
+  checkNativeRoutedComputeAdmission,
+);
+
+// The builder's fail-fast guards refuse an incomplete routed plan; nothing exercised the
+// refusal paths before this case.
+test(
+  "the native routed Compute fixture refuses an incomplete routing plan",
+  checkNativeRoutedComputeOverridesGuards,
 );
 
 test(
@@ -9085,6 +9102,13 @@ test(
 test(
   "gateway configuration preserves Slack reply modes and native overrides",
   preserveSlackReplyModesAndNativeOverrides,
+);
+
+// The kubernetes-compute-real suite never stores an enabled control UI, so the mirror's
+// browser-delegation branch never runs there; this pins it against the driver's render.
+test(
+  "the routed native expected gateway document renders browser delegation only for a writable admin Configuration",
+  renderBrowserDelegationOnlyForWritableAdminConfiguration,
 );
 
 test(

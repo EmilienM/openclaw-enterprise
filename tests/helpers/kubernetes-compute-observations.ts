@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import type { AgentRevision, AgentRevisionResponse } from "../../packages/contracts/src/index.ts";
+import type { KubernetesComputeDriverOptions } from "../../apps/controller/src/drivers/compute/kubernetes/index.ts";
+import { gatewayRoutingHostname } from "../../apps/controller/src/drivers/compute/kubernetes/gateway-routing-hostname.ts";
 import {
   agentName,
   gatewayName,
@@ -12,7 +14,7 @@ import {
 } from "./kubernetes-compute-real.mjs";
 
 type WireObject = Record<string, unknown>;
-type GatewaySnapshot = Pick<
+export type GatewaySnapshot = Pick<
   AgentRevision | AgentRevisionResponse["data"],
   "id" | "configurationId" | "configurationGeneration" | "configuration" | "harness"
 > & { gatewayManagedMode?: boolean };
@@ -39,6 +41,70 @@ type ClaimObservation = {
 };
 
 const sharedWorkspaceSize = "40Gi";
+
+// What the expected Gateway document renders from: the Installation's Compute options (the
+// trusted proxy CIDRs, the runtime and the routing plan) and the owning Namespace and Agent
+// for the native hook relay URL. Pass nothing to render the fixture document.
+// The options model the single-cluster Compute configuration only, where a configured runtime
+// carries http-chat admission. The driver's two-cluster executionCluster profile renders that
+// admission differently and is out of scope, so a caller with an execution cluster cannot use
+// these options and must not expect a faithful render.
+// The mirror renders the default all-interfaces "lan" listener and does not model a stored
+// "custom" bind (a supported routed shape), so it is not faithful for such a Configuration.
+// The native hook relay path mirrors the default harness home and does not model an
+// Installation whose Sandbox Driver sets a different harnessHome.
+// Exported so the integration suite can compare the mirror against the driver's render without
+// a cluster; the live assertion path stays assertReadyGateway.
+export type GatewayDocumentOptions = Pick<
+  KubernetesComputeDriverOptions,
+  "network" | "runtime" | "gatewayRouting"
+>;
+type GatewayDocumentOwner = { readonly agentId: string; readonly namespaceId?: string | undefined };
+
+// Mirror of the Compute driver's private usesWritableNativeAdminConfig, evaluated against the
+// stored document the revision was admitted from: the render applies the browser-delegation
+// branch only for a managed native admin UI. Kept in step with the driver by hand.
+function usesWritableNativeAdminConfig(configuration: unknown): boolean {
+  const gateway = optionalField(configuration, "gateway");
+  const auth = optionalField(gateway, "auth");
+  const trustedProxy = optionalField(auth, "trustedProxy");
+  const proxyAllowUsers = optionalField(trustedProxy, "allowUsers");
+  const identityScopes = optionalField(
+    optionalField(auth, "identityScopes"),
+    "occ-workspace-files",
+  );
+  const controlUi = optionalField(gateway, "controlUi");
+  const allowedOrigins = optionalField(controlUi, "allowedOrigins");
+  return (
+    optionalField(auth, "mode") === "trusted-proxy" &&
+    optionalField(trustedProxy, "userHeader") === "x-occ-identity" &&
+    Array.isArray(proxyAllowUsers) &&
+    proxyAllowUsers.includes("occ-workspace-files") &&
+    Array.isArray(identityScopes) &&
+    identityScopes.includes("operator.admin") &&
+    optionalField(controlUi, "enabled") === true &&
+    Array.isArray(allowedOrigins) &&
+    allowedOrigins.some((origin) => typeof origin === "string" && origin.trim().length > 0) &&
+    optionalField(controlUi, "dangerouslyDisableDeviceAuth") !== true &&
+    optionalField(controlUi, "dangerouslyAllowHostHeaderOriginFallback") !== true
+  );
+}
+
+// Walk `path` in `document`, creating plain objects where absent, and set `leaf` at the end.
+// Mirrors the Compute driver's ??= insertion of the native hook relay.
+function assignNested(document: WireObject, path: readonly string[], leaf: WireObject): void {
+  let target: WireObject = document;
+  for (const key of path.slice(0, -1)) {
+    const child = spread(target[key]);
+    target[key] = child;
+    target = child;
+  }
+  const last = path[path.length - 1];
+  if (last === undefined) {
+    throw new TypeError("the assign path must not be empty");
+  }
+  target[last] = leaf;
+}
 
 function isObject(value: unknown): value is WireObject {
   return value !== null && typeof value === "object";
@@ -152,13 +218,53 @@ function atLeast(left: unknown, right: unknown): boolean {
     : Number(leftPrimitive) >= Number(rightPrimitive);
 }
 
-function expectedGatewayDocument(snapshot: GatewaySnapshot): WireObject {
+/**
+ * Mirror of the document Compute renders for the admitted revision. The driver options model
+ * the single-cluster Compute configuration only: a configured runtime carries http-chat
+ * admission. The driver's two-cluster executionCluster profile renders that admission
+ * differently and is out of scope, so this render is not faithful for an Installation with an
+ * execution cluster.
+ * The mirror renders the default all-interfaces "lan" listener and does not model a stored
+ * "custom" bind (a supported routed shape), so it is not faithful for such a Configuration.
+ * The native hook relay path mirrors the default harness home and does not model an
+ * Installation whose Sandbox Driver sets a different harnessHome.
+ */
+export function expectedGatewayDocument(
+  snapshot: GatewaySnapshot,
+  driver?: GatewayDocumentOptions,
+  owner?: GatewayDocumentOwner,
+): WireObject {
   const configuration = snapshot.configuration;
+  const routing = driver?.gatewayRouting;
   const configuredGateway = field(configuration, "gateway");
   const configuredAuth = optionalField(configuredGateway, "auth");
   const configuredProxy = optionalField(configuredAuth, "trustedProxy");
   const allowUsers = optionalField(configuredProxy, "allowUsers") ?? [];
   const requiresScopes = array(allowUsers).some((user) => user !== "occ-workspace-files");
+  // The API revision response strips /compute/ to id and implementation, so the admission
+  // cannot be read here. In this harness every revision admits through the single-cluster
+  // path, whose admission carries http-chat:v1: exactly when the Installation configures a
+  // runtime; the fixture (no runtime) admits without it.
+  const defaultHttpChat = driver?.runtime !== undefined;
+  const configuredHttp = optionalField(configuredGateway, "http");
+  const configuredEndpoints = optionalField(configuredHttp, "endpoints");
+  const configuredChat = optionalField(configuredEndpoints, "chatCompletions");
+  const chatEnabledSetting = optionalField(configuredChat, "enabled");
+  const chatEnabled =
+    chatEnabledSetting === true || (defaultHttpChat && chatEnabledSetting !== false);
+  // Compute renders the scopes requirement whenever routing is set, even for the shared
+  // machine identity; the routed gateway refuses requests without the header.
+  const requiresScopesHeader =
+    (defaultHttpChat && chatEnabled) || requiresScopes || routing !== undefined;
+  // The routed Gateway admits its own callers instead of static proxy peers, so the fixture's
+  // loopback namespace CIDR does not apply.
+  const trustedProxies = driver?.network.gatewayTrustedProxyCidrs ?? ["127.0.0.1/32"];
+  const delegation =
+    routing !== undefined &&
+    driver?.runtime !== undefined &&
+    usesWritableNativeAdminConfig(configuration)
+      ? { credentialFile: "/var/run/openclaw/browser-delegation/browser-key" }
+      : undefined;
   const configuredAgents = field(configuration, "agents");
   const configuredDefaults = optionalField(configuredAgents, "defaults");
   const configuredEntries = optionalField(configuredAgents, "entries");
@@ -185,18 +291,31 @@ function expectedGatewayDocument(snapshot: GatewaySnapshot): WireObject {
       : {}),
     gateway: {
       ...spread(configuredGateway),
+      ...(defaultHttpChat
+        ? {
+            http: {
+              ...spread(configuredHttp),
+              endpoints: {
+                ...spread(configuredEndpoints),
+                chatCompletions: { ...spread(configuredChat), enabled: chatEnabled },
+              },
+            },
+          }
+        : {}),
       // Compute renders an all-interfaces listener for an omitted or auto bind.
       bind: "lan",
-      trustedProxies: ["127.0.0.1/32"],
+      trustedProxies: [...trustedProxies],
       allowRealIpFallback: true,
       auth: {
         ...spread(configuredAuth),
         mode: "trusted-proxy",
         trustedProxy: {
           ...spread(configuredProxy),
-          ...(requiresScopes
+          ...(delegation === undefined ? {} : { delegation }),
+          ...(requiresScopesHeader
             ? {
-                // Human identities require the scopes header; machine-only access does not.
+                // Human identities require the scopes header; routing requires it for every
+                // caller, machine identity included.
                 requiredHeaders: [
                   ...array(optionalField(configuredProxy, "requiredHeaders") ?? []),
                   ...(array(optionalField(configuredProxy, "requiredHeaders") ?? []).some(
@@ -221,6 +340,32 @@ function expectedGatewayDocument(snapshot: GatewaySnapshot): WireObject {
       },
     },
   };
+  if (
+    snapshot.harness.id === "codex" &&
+    snapshot.harness.mode === "dedicated" &&
+    routing !== undefined &&
+    driver?.runtime !== undefined
+  ) {
+    // Compute renders the native hook relay for Dedicated Codex behind routing so the paired
+    // Harness reaches its own native hooks through the routed Gateway.
+    if (owner?.namespaceId === undefined) {
+      throw new TypeError("the native hook relay URL needs the owning Namespace ID");
+    }
+    const hostname = gatewayRoutingHostname(routing);
+    const authority =
+      routing.endpointPort === undefined || routing.endpointPort === 443
+        ? hostname
+        : `${hostname}:${routing.endpointPort}`;
+    assignNested(
+      document,
+      ["plugins", "entries", "codex", "config", "appServer", "nativeHookRelay"],
+      {
+        url: `https://${authority}/namespaces/${owner.namespaceId}/agents/${owner.agentId}/node/__openclaw__/native-hook`,
+        // The paired Harness entrypoint creates this directory under its own HOME (/home/node).
+        credentialDirectory: "/home/node/.oce-native-hooks",
+      },
+    );
+  }
   const provider = field(snapshot.harness.configuration, "modelProvider");
   if (snapshot.harness.id === "openclaw" && provider !== undefined) {
     const models = document.models;
@@ -274,6 +419,7 @@ export function assertReadyGateway(
   agentId: string,
   namespaceId: string | undefined,
   snapshot: GatewaySnapshot,
+  documentOptions?: GatewayDocumentOptions,
 ): Promise<SnapshotDeploymentObservation>;
 export function assertReadyGateway(
   namespaceName: string,
@@ -286,6 +432,7 @@ export async function assertReadyGateway(
   agentId: string,
   namespaceId?: string,
   snapshot?: GatewaySnapshot,
+  documentOptions?: GatewayDocumentOptions,
 ): Promise<DeploymentObservation | SnapshotDeploymentObservation> {
   let observedSnapshot: SnapshotDeploymentObservation | undefined;
   const name = gatewayName(agentId);
@@ -324,7 +471,9 @@ export async function assertReadyGateway(
   );
   assertResourceName(deployment, name, "the gateway Deployment");
   const expectedNativeDocument =
-    snapshot === undefined ? undefined : expectedGatewayDocument(snapshot);
+    snapshot === undefined
+      ? undefined
+      : expectedGatewayDocument(snapshot, documentOptions, { agentId, namespaceId });
   if (snapshot !== undefined) {
     const document = JSON.stringify(snapshot.configuration);
     const template = deployment.spec.template;

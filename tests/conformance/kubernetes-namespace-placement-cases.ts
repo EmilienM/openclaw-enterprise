@@ -26,8 +26,13 @@ import {
   apiKeyAuth,
   options,
   routedOptions,
+  gatewayRouting,
   routedRevision,
 } from "../helpers/kubernetes-routed-scenarios.mjs";
+import {
+  fixtureComputeConfiguration,
+  nativeRoutedComputeOverrides,
+} from "../helpers/kubernetes-compute-real.mjs";
 
 export { unexpectedNodeEnrollment };
 
@@ -88,6 +93,82 @@ export async function checkDedicatedRuntimeWorkspaceTransport() {
     }
     assert.equal(clusterReads, 0);
   }
+}
+
+// The native-runtime mode of the kubernetes-compute-real suite configures the routed shape
+// through the shared fixture builder. 4c29c46922 refused dedicated Agents at admission when
+// the Installation configures a runtime without gateway routing, and nothing exercised the
+// native shape until then, so this case pins it: the builder applies the routing plan the
+// driver admits, drops the fixture's static gateway clients, and the dedicated-harness
+// admission path (the one that produced the issue's 400) passes.
+export function checkNativeRoutedComputeAdmission() {
+  const runtime = {
+    transportSecretPrefix: "transport",
+    gatewayStorageClassName: "local-path",
+    gatewayNodeSelector: { "kubernetes.io/hostname": "native-routed-node" },
+  };
+  const routing = { ...gatewayRouting, endpointPort: 8443 };
+  const trustedProxyCidrs = ["10.42.0.0/16"];
+  const configuration = fixtureComputeConfiguration({
+    ...nativeRoutedComputeOverrides({ routing, trustedProxyCidrs }),
+    // The fixture binds the loopback kubeconfig from the environment; the fast suite selects none.
+    authentication: { mode: "inCluster" },
+    images: { gateway: "gateway:local", agent: "agent:local", requireImmutableDigest: false },
+    runtime,
+  });
+  assert.equal(configuration.gatewayRouting?.hostname, gatewayRouting.hostname);
+  assert.equal(Object.hasOwn(configuration.network, "gatewayClients"), false);
+  assert.deepEqual(configuration.network.gatewayTrustedProxyCidrs, trustedProxyCidrs);
+  const codex: RevisionHarnessDescriptor = { id: "codex", version: "1.0.0", mode: "dedicated" };
+  const authentication: HarnessAuthSnapshot = apiKeyAuth;
+  const codexConfiguration = createHarnessConfiguration("codex", "gpt-5");
+  const driver = new KubernetesComputeDriver(configuration, {
+    nodeEnrollment: unexpectedNodeEnrollment(),
+  });
+  // The routed native fixture admits the dedicated Harness both for deployment validation
+  // ({} bindings) and for the Agent-save shape (null bindings): the same path that refused
+  // the issue's 400 before the routed shape.
+  driver.validateHarnessAuth(codex, authentication, codexConfiguration, {});
+  driver.validateHarnessAuth(codex, authentication, codexConfiguration, null);
+}
+
+// The native-runtime mode and checkNativeRoutedComputeAdmission both build the routed shape
+// through nativeRoutedComputeOverrides. Its fail-fast guards refuse an incomplete plan before
+// any driver is constructed; nothing exercised the refusal paths, so a dropped guard would go
+// unnoticed.
+export function checkNativeRoutedComputeOverridesGuards() {
+  const routing = { ...gatewayRouting, endpointPort: 8443 };
+  const overridesType = (plan: unknown) =>
+    plan as Parameters<typeof nativeRoutedComputeOverrides>[0];
+  const routingPlan = "native routed Compute configuration requires a Gateway routing plan";
+  const cidrs = "native routed Compute configuration requires the Gateway's trusted proxy CIDRs";
+  assert.throws(() => nativeRoutedComputeOverrides(), { message: routingPlan });
+  assert.throws(() => nativeRoutedComputeOverrides(overridesType({})), { message: routingPlan });
+  assert.throws(
+    () =>
+      nativeRoutedComputeOverrides(
+        overridesType({ routing: undefined, trustedProxyCidrs: ["10.42.0.0/16"] }),
+      ),
+    { message: routingPlan },
+  );
+  assert.throws(() => nativeRoutedComputeOverrides(overridesType({ routing })), {
+    message: cidrs,
+  });
+  assert.throws(() => nativeRoutedComputeOverrides({ routing, trustedProxyCidrs: [] }), {
+    message: cidrs,
+  });
+  // A non-array trustedProxyCidrs is refused, not iterated.
+  assert.throws(
+    () =>
+      nativeRoutedComputeOverrides(overridesType({ routing, trustedProxyCidrs: "10.42.0.0/16" })),
+    { message: cidrs },
+  );
+  // The happy path still builds the routed shape and copies the CIDRs.
+  const trustedProxyCidrs = ["10.42.0.0/16"];
+  const built = nativeRoutedComputeOverrides({ routing, trustedProxyCidrs });
+  assert.deepEqual(built.network?.gatewayTrustedProxyCidrs, trustedProxyCidrs);
+  assert.notEqual(built.network?.gatewayTrustedProxyCidrs, trustedProxyCidrs);
+  assert.equal(built.network && Object.hasOwn(built.network, "gatewayClients"), false);
 }
 
 // Preparation refused these Installation settings only after a dedicated deployment stopped
