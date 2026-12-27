@@ -2,7 +2,7 @@
 # digest values in the committed Dockerfile; deploy/konflux/assemble.py carries the
 # committed values back here on regeneration, so a bump needs no other change.
 ARG HI_RUNTIME=registry.access.redhat.com/hi/nodejs:24@sha256:514450e6368ccdb68256bd70e8c12ec0bf9aab60ee25bce9db0c8099655fb5b2
-ARG HI_BUILDER=registry.access.redhat.com/hi/nodejs:24-builder@sha256:ae21caa0b1c911820cf5e0ef6a04975c596e661ac33c26555c8e7f3e6a77002c
+ARG HI_BUILDER=registry.access.redhat.com/hi/nodejs:24-builder@sha256:029e9dbade3ffad1575eaab82459420db14a07277ebea10569e5dadbb5733364
 # The pipeline passes OCE_COMMIT={{revision}}; map it onto the revision the recipe
 # stamps from OCC_BUILD_REVISION (the recipe patch drops that ARG's empty default).
 ARG OCE_COMMIT
