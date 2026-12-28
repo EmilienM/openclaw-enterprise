@@ -11,13 +11,13 @@ arches:
     name: expat
     evr: 2.11.0-1.1.hum1
     sourcerpm: expat-2.11.0-1.1.hum1.src.rpm
-  - url: https://packages.redhat.com/api/pulp-content/public-hummingbird/aarch64/Packages/g/git-core-2.56.1-1.1.hum1.aarch64.rpm
+  - url: https://packages.redhat.com/api/pulp-content/public-hummingbird/aarch64/Packages/g/git-core-2.98.0-1.hum1.aarch64.rpm
     repoid: public-hummingbird-aarch64-rpms
-    size: 6015620
-    checksum: sha256:e8d15a0410c592512b48537318da3a205a5fff9eae3ca0decbf9eef6f126aaf8
+    size: 6152397
+    checksum: sha256:df2bcb458b27420eb4332a02fcb4d95f587b8bf39d67d2c19b6e53d0eb84b83a
     name: git-core
-    evr: 2.56.1-1.1.hum1
-    sourcerpm: git-2.56.1-1.1.hum1.src.rpm
+    evr: 2.98.0-1.hum1
+    sourcerpm: git-2.98.0-1.hum1.src.rpm
   - url: https://packages.redhat.com/api/pulp-content/public-hummingbird/aarch64/Packages/g/gzip-1.15-1.1.hum1.aarch64.rpm
     repoid: public-hummingbird-aarch64-rpms
     size: 197346
@@ -67,12 +67,12 @@ arches:
     checksum: sha256:8be3bfd54cc1f171bdfc484dfb5d9f61ea6b6a9b1571a60a4ed1f88ac3e3684e
     name: expat
     evr: 2.11.0-1.1.hum1
-  - url: https://packages.redhat.com/api/pulp-content/public-hummingbird/source/Packages/g/git-2.56.1-1.1.hum1.src.rpm
+  - url: https://packages.redhat.com/api/pulp-content/public-hummingbird/source/Packages/g/git-2.98.0-1.hum1.src.rpm
     repoid: public-hummingbird-source-rpms
-    size: 8586315
-    checksum: sha256:92ded86ea467be8ef12316ea83f84e27c34b056adc3958d8e791f2fd9a269c20
+    size: 8816182
+    checksum: sha256:7f0b06669792f0e2b82e579ef906a0470d431327d7b940132f97f6b784c8ac62
     name: git
-    evr: 2.56.1-1.1.hum1
+    evr: 2.98.0-1.hum1
   - url: https://packages.redhat.com/api/pulp-content/public-hummingbird/source/Packages/g/gzip-1.15-1.1.hum1.src.rpm
     repoid: public-hummingbird-source-rpms
     size: 868164
@@ -113,13 +113,13 @@ arches:
     name: expat
     evr: 2.11.0-1.1.hum1
     sourcerpm: expat-2.11.0-1.1.hum1.src.rpm
-  - url: https://packages.redhat.com/api/pulp-content/public-hummingbird/x86_64/Packages/g/git-core-2.56.1-1.1.hum1.x86_64.rpm
+  - url: https://packages.redhat.com/api/pulp-content/public-hummingbird/x86_64/Packages/g/git-core-2.98.0-1.hum1.x86_64.rpm
     repoid: public-hummingbird-x86_64-rpms
-    size: 6066728
-    checksum: sha256:b3b12a42d4e004cfd043a52fa6fd627a57f500cfb961f0d2ce2dbfdd656a4b1c
+    size: 6259512
+    checksum: sha256:d111bd652c8297a17b9d648441b5b281bf62231aaa4f21e60ede1bd3f94b0239
     name: git-core
-    evr: 2.56.1-1.1.hum1
-    sourcerpm: git-2.56.1-1.1.hum1.src.rpm
+    evr: 2.98.0-1.hum1
+    sourcerpm: git-2.98.0-1.hum1.src.rpm
   - url: https://packages.redhat.com/api/pulp-content/public-hummingbird/x86_64/Packages/g/gzip-1.15-1.1.hum1.x86_64.rpm
     repoid: public-hummingbird-x86_64-rpms
     size: 204336
@@ -169,12 +169,12 @@ arches:
     checksum: sha256:8be3bfd54cc1f171bdfc484dfb5d9f61ea6b6a9b1571a60a4ed1f88ac3e3684e
     name: expat
     evr: 2.11.0-1.1.hum1
-  - url: https://packages.redhat.com/api/pulp-content/public-hummingbird/source/Packages/g/git-2.56.1-1.1.hum1.src.rpm
+  - url: https://packages.redhat.com/api/pulp-content/public-hummingbird/source/Packages/g/git-2.98.0-1.hum1.src.rpm
     repoid: public-hummingbird-source-rpms
-    size: 8586315
-    checksum: sha256:92ded86ea467be8ef12316ea83f84e27c34b056adc3958d8e791f2fd9a269c20
+    size: 8816182
+    checksum: sha256:7f0b06669792f0e2b82e579ef906a0470d431327d7b940132f97f6b784c8ac62
     name: git
-    evr: 2.56.1-1.1.hum1
+    evr: 2.98.0-1.hum1
   - url: https://packages.redhat.com/api/pulp-content/public-hummingbird/source/Packages/g/gzip-1.15-1.1.hum1.src.rpm
     repoid: public-hummingbird-source-rpms
     size: 868164
