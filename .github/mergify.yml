@@ -1,0 +1,46 @@
+# yaml-language-server: $schema=https://docs.mergify.com/mergify-configuration-schema.json
+#
+# Mergify merges a pull request into main once a maintainer has approved it and
+# the Konflux jobs and the OCE pins check have passed. It reads this file from
+# main. https://docs.mergify.com/merge-protections/auto-merge/
+#
+# The merge queue stays off on purpose. It would update or copy each pull
+# request before merging, and every new commit starts another Konflux runtime
+# build of more than an hour.
+
+merge_protections_settings:
+  # Convert a pull request to a draft to hold it back.
+  auto_merge_conditions:
+    - base = main
+    - -draft
+    - -conflict
+
+merge_protections:
+  - name: Maintainer approval and Konflux
+    if:
+      - base = main
+    success_conditions:
+      # Mergify counts only reviewers with write, maintain or admin permission.
+      - "#approved-reviews-by >= 1"
+      - "#changes-requested-reviews-by = 0"
+      # Both image builds run on every pull request into main.
+      - check-success = @konflux-internal-p02/Konflux Production Internal / base-image-oce-controller-on-pull-request
+      - check-success = @konflux-internal-p02/Konflux Production Internal / base-image-oce-runtime-on-pull-request
+      # Every other Konflux check (stage-ecp and roxctl-cves today) must finish
+      # without failing. Konflux registers them when the builds start. They are
+      # optional scenarios, so Konflux reports their warnings and failures as
+      # neutral, which does not block the merge.
+      - -check-failure ~= ^(Konflux Production Internal|Red Hat Konflux) /
+      - -check-pending ~= ^(Konflux Production Internal|Red Hat Konflux) /
+
+  # Keep these paths equal to the pull_request paths in
+  # .github/workflows/konflux-oce-pins.yml. The check never reports on other
+  # pull requests, so requiring it there would block them forever.
+  - name: OCE Konflux pins
+    if:
+      - base = main
+      - files ~= ^(\.github/workflows/konflux-oce-pins\.yml|Dockerfile|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|deploy/docker/Dockerfile\.konflux\.oce-[^/]*|deploy/(konflux|runtime)/.+|prefetch-input/oce-controller/.+)$
+    success_conditions:
+      # The pins refresh workflow dispatches this check on its own branch, so
+      # nobody has to start it on the refresh pull request.
+      - check-success = @github-actions/Check OCE Konflux pins
