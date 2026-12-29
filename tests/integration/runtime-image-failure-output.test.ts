@@ -7,7 +7,7 @@ import { inspect } from "node:util";
 import test, { type TestContext } from "node:test";
 import { setEnvironment } from "../helpers/environment.ts";
 import { writeCommand } from "../helpers/fake-commands.ts";
-import { fileTemporaryDirectory } from "../helpers/temporary-directory.mjs";
+import { fileTemporaryDirectory } from "../helpers/temporary-directory.ts";
 
 const reporterMessageLimit = 16_384;
 
@@ -24,8 +24,14 @@ process.env.OCC_DOCKER_BIN = fakeDocker;
 process.env.OCC_TEST_RUNTIME_IMAGE = "localhost/oce/runtime:failure-output-test";
 const { failureTail, runDocker, waitForDockerLog } =
   await import("../helpers/runtime-image-docker.ts");
-const { containerLogTail, gatewayReadinessReport, listGatewayPlugins, waitForGatewayReady } =
-  await import("../helpers/runtime-image-gateway-observations.ts");
+const {
+  containerLogTail,
+  gatewayLogsThroughReady,
+  gatewayReadinessReport,
+  hasDeferredAgentIntegrityGate,
+  listGatewayPlugins,
+  waitForGatewayReady,
+} = await import("../helpers/runtime-image-gateway-observations.ts");
 const { runGatewaySmoke } = await import("../helpers/runtime-image-startup.ts");
 const { followContainer } = await import("../helpers/docker-follow.ts");
 
@@ -157,6 +163,40 @@ test("a log wait fails at once when the container stops first, keeping the end o
     error.message.length < reporterMessageLimit,
     `message is ${error.message.length} chars`,
   );
+});
+
+test("Gateway startup log entries include a gateway ready line logged after the readiness answer", async (t) => {
+  setEnvironment(t, { FAKE_DOCKER_MODE: "gateway-ready-late" });
+  // What a `docker logs` read right after the readiness wait returned in the failing run.
+  const snapshot = await runDocker(["logs", "fake-container"]);
+  assert.doesNotMatch(snapshot.stdout, /"gateway ready"/);
+  const { logs, entries } = await gatewayLogsThroughReady("fake-container");
+  assert.match(logs, /gateway startup outcomes/);
+  assert.deepEqual(entries.at(-1), {
+    subsystem: "gateway",
+    level: "info",
+    message: "gateway ready",
+  });
+});
+
+test("retained Gateway logs must show the pending integrity gate for the replacement's Agent", () => {
+  const gate =
+    "agent database integrity gate for main: reason=no-proof, mode=deferred, outcome=pending, elapsedMs=47";
+  const previous = JSON.stringify({ hostname: "previous", message: gate });
+  const retained = (message: string) =>
+    [previous, JSON.stringify({ hostname: "replacement", message })].join("\n");
+
+  // A previous boot's valid gate must not mask a missing or failed check on this boot.
+  assert.equal(hasDeferredAgentIntegrityGate(previous, "replacement"), false);
+  for (const message of [
+    "agent database stale lease: owner-pid-dead; previous release not observed",
+    gate.replace("main", "other"),
+    gate.replace("deferred", "full"),
+    gate.replace("pending", "failed"),
+  ]) {
+    assert.equal(hasDeferredAgentIntegrityGate(retained(message), "replacement"), false, message);
+  }
+  assert.equal(hasDeferredAgentIntegrityGate(retained(gate), "replacement"), true);
 });
 
 test("a follower whose docker wait never returns takes the exit, and its time, from inspect", async (t) => {

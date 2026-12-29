@@ -11,7 +11,7 @@ import {
   writeSync,
 } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { TextDecoder } from "node:util";
+import { isDeepStrictEqual, TextDecoder } from "node:util";
 
 // A BOM in a Git path is filename data, not an encoding marker.
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -234,18 +234,42 @@ function suiteIndex(commit: string) {
     }
     lanes.set(name, `scripts/ci/test-suites/${match[1]}`);
   }
-  const ci = property(index.groups, "ci");
-  if (!Array.isArray(ci)) {
+  // CI runs this policy alone from the trusted base. Read only its tag data
+  // and fall back to full CI if a partial or malformed index could hide a lane.
+  const tags = index.runTags;
+  if (index.groups !== undefined || !isObject(tags) || Object.keys(tags).length !== lanes.size) {
     throw new InspectionError("suite index has an unexpected shape", "manifest_unavailable");
   }
-  const names: unknown[] = ci;
+  // A narrow run skips the workflow's full matrix check. Keep the OpenShell
+  // caller and its private models together even for an unrelated test edit.
   if (
-    !names.every((name): name is string => typeof name === "string" && lanes.has(name)) ||
-    !names.includes(fallbackLane)
+    lanes.has("openshell-private-model") &&
+    (!isDeepStrictEqual(tags.openshell, ["full-integ"]) ||
+      !isDeepStrictEqual(tags["openshell-private-model"], ["full-integ"]))
   ) {
-    throw new InspectionError("suite index has an unexpected shape", "manifest_unavailable");
+    throw new InspectionError("invalid OpenShell lane tags", "manifest_unavailable");
   }
-  return { lanes, ci: new Set(names) };
+  const ci = new Set<string>();
+  for (const [lane, values] of Object.entries(tags)) {
+    if (!lanes.has(lane) || !Array.isArray(values)) {
+      throw new InspectionError("invalid lane tags", "manifest_unavailable");
+    }
+    if (values.length === 0 || (values.length === 1 && values[0] === "full-integ")) {
+      continue;
+    }
+    if (
+      values.length !== 2 ||
+      values[0] !== "require-on-every-merge" ||
+      values[1] !== "full-integ"
+    ) {
+      throw new InspectionError("invalid lane tags", "manifest_unavailable");
+    }
+    ci.add(lane);
+  }
+  if (!ci.has(fallbackLane)) {
+    throw new InspectionError("missing CI fallback lane", "manifest_unavailable");
+  }
+  return { lanes, ci };
 }
 
 function isLaneFile(file: unknown): file is LaneFile {
@@ -510,6 +534,7 @@ export function classify(mainTestAdvisory = false): Classification {
     const diff = git(
       "diff",
       "--raw",
+      "--no-abbrev",
       "-z",
       "--no-renames",
       "--no-ext-diff",
@@ -530,6 +555,7 @@ export function classify(mainTestAdvisory = false): Classification {
       throw new InspectionError("diff has an unexpected shape", "malformed_diff");
     }
     const tests = [];
+    const testBlobs = new Set<string>();
     const manifests = [];
     let documents = 0;
     for (let i = 0; i < fields.length; i += 2) {
@@ -538,7 +564,7 @@ export function classify(mainTestAdvisory = false): Classification {
       const header =
         rawHeader === undefined
           ? null
-          : /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([AMDT])$/.exec(rawHeader);
+          : /^:(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) ([AMDT])$/.exec(rawHeader);
       if (!header || rawPath === undefined) {
         throw new InspectionError("diff has an unexpected shape", "malformed_diff");
       }
@@ -548,7 +574,8 @@ export function classify(mainTestAdvisory = false): Classification {
       } catch {
         throw new InspectionError("filename is not UTF-8", "filename_not_utf8");
       }
-      if (header[3] === "T") {
+      const [, oldMode, newMode, oldId, newId, status] = header;
+      if (status === "T") {
         throw new InspectionError("diff contains a type change", "unsupported_change");
       }
       const kind = documentationPath(path)
@@ -565,14 +592,13 @@ export function classify(mainTestAdvisory = false): Classification {
         canonicalPush &&
         fields.length === 2 &&
         kind === "test" &&
-        header[3] === "M";
+        status === "M";
       if (!kind || (push && kind !== "docs" && !advisoryTest)) {
         throw new InspectionError(
           "diff contains a path or change outside the documentation allowlist",
           "ineligible_change",
         );
       }
-      const [, oldMode, newMode, status] = header;
       if (
         (status === "A" && (oldMode !== "000000" || newMode !== "100644")) ||
         (status === "D" && (oldMode !== "100644" || newMode !== "000000")) ||
@@ -586,6 +612,17 @@ export function classify(mainTestAdvisory = false): Classification {
       if (kind === "docs") {
         documents += 1;
       } else if (kind === "test") {
+        for (const [mode, id] of [
+          [oldMode, oldId],
+          [newMode, newId],
+        ]) {
+          if (!id || !oid.test(id) || (mode === "000000") !== /^0+$/.test(id)) {
+            throw new InspectionError("diff has an invalid test blob", "malformed_diff");
+          }
+          if (mode === "100644") {
+            testBlobs.add(id);
+          }
+        }
         tests.push(path);
       } else {
         if (status !== "M") {
@@ -603,6 +640,21 @@ export function classify(mainTestAdvisory = false): Classification {
         reason: `verified ${documents} documentation changes`,
         category: "docs_only",
       };
+    }
+    // A consumer may compute its import path. Check both versions, including removed exports.
+    const sources = batchContents([...testBlobs]);
+    for (const id of testBlobs) {
+      const source = sources.get(id);
+      if (!source || source.includes(0)) {
+        throw new InspectionError("changed test source is unavailable", "git_inspection_failed");
+      }
+      // An export declaration cannot start with export followed by an opening parenthesis.
+      if (/\bexport\b(?!\s*\()/.test(decoder.decode(source))) {
+        throw new InspectionError(
+          "a changed test may expose exports to other lanes",
+          "referenced_test",
+        );
+      }
     }
     const lanes = selectTestLanes(mergeBase, tested, tests, manifests);
     return {
@@ -662,7 +714,15 @@ function main() {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === "--main-test-advisory") {
     const result = process.env.GITHUB_EVENT_NAME === "push" ? classify(true) : undefined;
-    console.log(JSON.stringify(result?.mode === "tests" ? result.lanes : []));
+    const lanes = new Set(result?.mode === "tests" ? result.lanes : []);
+    if (
+      ["postgres", "postgres-application", "postgres-auth", "postgres-platform"].some((lane) =>
+        lanes.has(lane),
+      )
+    ) {
+      lanes.add("postgres-application");
+    }
+    console.log(JSON.stringify([...lanes].sort()));
     return;
   }
   checkArguments(args);

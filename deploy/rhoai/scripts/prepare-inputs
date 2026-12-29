@@ -26,8 +26,10 @@ if [[ "$mode" == bootstrap ]]; then
   : "${OCC_ADMIN_EMAIL:?Set the bootstrap administrator email}"
   : "${CONTROLLER_IMAGE:?Set the controller image digest}"
   : "${RUNTIME_IMAGE:?Set the runtime image digest}"
-  [[ "$CONTROLLER_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]]
-  [[ "$RUNTIME_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]]
+  [[ "$CONTROLLER_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]] ||
+    { echo "CONTROLLER_IMAGE must be an immutable @sha256 digest: $CONTROLLER_IMAGE" >&2; exit 1; }
+  [[ "$RUNTIME_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]] ||
+    { echo "RUNTIME_IMAGE must be an immutable @sha256 digest: $RUNTIME_IMAGE" >&2; exit 1; }
 fi
 
 export OCC_CLUSTER_NAME
@@ -50,12 +52,28 @@ oc -n default get endpointslices -l kubernetes.io/service-name=kubernetes -o jso
   jq -e '[.items[].ports[] | select(.protocol == "TCP") | .port] | unique |
     if length > 0 and all(type == "number") then map({protocol:"TCP", port:.})
     else error("expected Kubernetes API TCP ports") end' > "$OCC_INPUT_DIRECTORY/api-ports.json"
+# OVN-Kubernetes applies egress policy after the kubernetes Service translates
+# port 443, so the chart policies must open the API server port.
+export API_PORT
+API_PORT=$(jq -er 'if length == 1 then .[0].port
+  else error("expected one Kubernetes API TCP port") end' "$OCC_INPUT_DIRECTORY/api-ports.json")
 oc -n openshift-ingress get pods \
   -l ingresscontroller.operator.openshift.io/deployment-ingresscontroller=default -o json |
   jq -e '[.items[].status.podIP] | unique |
     if length > 0 and all(type == "string" and (contains(":") | not)) then map(. + "/32")
     else error("expected IPv4 router Pod addresses") end' > "$OCC_INPUT_DIRECTORY/router-cidrs.json"
+# The private Gateway Service name the chart derives from the release defaults.
+# The full hostname must be written explicitly: an empty Helm value derives the
+# short ".svc" form, which the sandbox resolver cannot resolve because it has
+# no search domains.
+cluster_service_domain=$(oc -n openshift-dns get configmap dns-default -o jsonpath='{.data.Corefile}' |
+  awk '$1 == "kubernetes" { print $2; exit }')
+export PRIVATE_GATEWAY_HOST
+PRIVATE_GATEWAY_HOST="occ-gateway-$(printf '%s' 'openclaw-system/oce-agent-gateways' | sha256sum | cut -c1-12).envoy-gateway-system.svc.$cluster_service_domain"
+[[ "$PRIVATE_GATEWAY_HOST" =~ ^occ-gateway-[a-f0-9]{12}\.envoy-gateway-system\.svc\.[a-z0-9-]+(\.[a-z0-9-]+)+$ ]] ||
+  { echo "Could not derive the private Gateway hostname from openshift-dns/dns-default: $PRIVATE_GATEWAY_HOST" >&2; exit 1; }
 
+values_copied=false
 for name in values installation; do
   if [[ ! -e "$OCC_INPUT_DIRECTORY/$name.yaml" ]]; then
     if [[ "$mode" == refresh ]]; then
@@ -63,21 +81,21 @@ for name in values installation; do
       exit 1
     fi
     install -m 600 "$OCE_CHECKOUT/deploy/examples/production/$name.yaml" "$OCC_INPUT_DIRECTORY/$name.yaml"
+    if [[ "$name" == values ]]; then
+      values_copied=true
+    fi
   fi
 done
-if [[ ! -e "$OCC_INPUT_DIRECTORY/bootstrap-pvc.yaml" ]]; then
-  install -m 600 "$repository/manifests/openshift/base/control-plane/bootstrap-pvc.yaml" "$OCC_INPUT_DIRECTORY/bootstrap-pvc.yaml"
+if [[ ! -e "$OCC_INPUT_DIRECTORY/control-plane-postgres-egress.yaml" ]]; then
+  install -m 600 "$repository/manifests/openshift/base/control-plane/control-plane-postgres-egress.yaml" \
+    "$OCC_INPUT_DIRECTORY/control-plane-postgres-egress.yaml"
 fi
-for name in control-plane-postgres-egress control-plane-kube-api-egress; do
-  if [[ ! -e "$OCC_INPUT_DIRECTORY/$name.yaml" ]]; then
-    install -m 600 "$repository/manifests/openshift/base/control-plane/$name.yaml" "$OCC_INPUT_DIRECTORY/$name.yaml"
-  fi
-done
 
 if [[ "$mode" == bootstrap ]]; then
   yq -i '.images.controller = strenv(CONTROLLER_IMAGE) |
     .auth.baseUrl = "https://" + strenv(OCC_CONSOLE_HOST) |
     .bootstrap.adminEmail = strenv(OCC_ADMIN_EMAIL) |
+    .bootstrap.credentials.secretName = "occ-bootstrap-credentials" |
     .database.caSecretName = "occ-database-ca" |
     .database.cidrs = [strenv(PG_POD_CIDR)] |
     .api.clients = [{"namespace":"openshift-ingress","podLabels":{
@@ -86,11 +104,19 @@ if [[ "$mode" == bootstrap ]]; then
       "cidrs":load(strenv(OCC_INPUT_DIRECTORY) + "/router-cidrs.json"),
       "clientAddressHeader":"x-forwarded-for"} |
     .cluster.cidrs = [strenv(API_SERVICE_CIDR)] + load(strenv(OCC_INPUT_DIRECTORY) + "/api-cidrs.json") |
+    .cluster.port = env(API_PORT) |
     .controlPlane.nodeSelector = {"oce-role":"control"} |
+    # Let the stock restricted-v2 SCC assign the control plane UID and fsGroup.
+    .controlPlane.podIdentity = "admission" |
+    # The null k8s-app is the Helm delete-default idiom: it removes the
+    # inherited k8s-app: kube-dns chart label so DNS peer selectors match
+    # OpenShift DNS pods. Do not "fix" it; see tests/test_prepare_inputs.py.
     .dns = {"namespace":"openshift-dns","podLabels":{
       "dns.operator.openshift.io/daemonset-dns":"default","k8s-app":null}}' \
     "$OCC_INPUT_DIRECTORY/values.yaml"
+  # Agent Pods get their UID and fsGroup from restricted-v2 too.
   yq -i '.occ.cluster = strenv(OCC_CLUSTER_NAME) |
+    .drivers.compute.configuration.podIdentity = "admission" |
     .drivers.compute.configuration.images.gateway = strenv(RUNTIME_IMAGE) |
     .drivers.compute.configuration.images.agent = strenv(RUNTIME_IMAGE) |
     .drivers.compute.configuration.network.dns = {"namespace":"openshift-dns",
@@ -100,17 +126,17 @@ if [[ "$mode" == bootstrap ]]; then
     .drivers.compute.configuration.runtime.gatewayNodeSelector = {"oce-role":"control"}' \
     "$OCC_INPUT_DIRECTORY/installation.yaml"
   # Initial install keeps the launcher off until private routing and admin HTTPS are ready.
-  # Configure it after Agent deployment; an OAuth Route alone is insufficient.
-  # See deploy/rhoai/README.md#other-profiles.
+  # Configure it after Agent deployment.
+  # See deploy/rhoai/manifests/agents/native-admin.md. The private Gateway hostname is
+  # written now so enabling routing later never derives the short ".svc" form.
   yq -i '.agentNativeAdmin.enabled = false |
-    .agentNativeAdmin.domain = "" | .agentNativeAdmin.sharedCookieDomain = "" |
-    .gatewayRouting.enabled = false' "$OCC_INPUT_DIRECTORY/values.yaml"
+    .gatewayRouting.enabled = false |
+    .gatewayRouting.private.hostname = strenv(PRIVATE_GATEWAY_HOST)' "$OCC_INPUT_DIRECTORY/values.yaml"
   yq -i '.drivers.compute.configuration.network.gatewayTrustedProxyCidrs = ["127.0.0.1/32"] |
     .drivers.compute.configuration.network.gatewayClients = [{"namespace":"openclaw-system","podLabels":{
       "app.kubernetes.io/name":"openclaw-enterprise","app.kubernetes.io/instance":"oce","app.kubernetes.io/component":"api"}}] |
     del(.drivers.compute.configuration.gatewayRouting)' \
     "$OCC_INPUT_DIRECTORY/installation.yaml"
-  yq -i '.spec.storageClassName = "gp3-csi"' "$OCC_INPUT_DIRECTORY/bootstrap-pvc.yaml"
 else
   if ! yq -e '.api.trustedProxy' "$OCC_INPUT_DIRECTORY/values.yaml" >/dev/null; then
     echo 'Missing api.trustedProxy in values.yaml; run prepare-inputs bootstrap first.' >&2
@@ -120,21 +146,27 @@ else
   # configured proxy preset and header.
   yq -i '.database.cidrs = [strenv(PG_POD_CIDR)] |
     .api.trustedProxy.cidrs = load(strenv(OCC_INPUT_DIRECTORY) + "/router-cidrs.json") |
-    .cluster.cidrs = [strenv(API_SERVICE_CIDR)] + load(strenv(OCC_INPUT_DIRECTORY) + "/api-cidrs.json")' \
+    .cluster.cidrs = [strenv(API_SERVICE_CIDR)] + load(strenv(OCC_INPUT_DIRECTORY) + "/api-cidrs.json") |
+    .cluster.port = env(API_PORT)' \
     "$OCC_INPUT_DIRECTORY/values.yaml"
 fi
 
-yq -i '.spec.egress[0].to = (load(strenv(OCC_INPUT_DIRECTORY) + "/api-cidrs.json") | map({"ipBlock":{"cidr":.}})) |
-  .spec.egress[0].ports = load(strenv(OCC_INPUT_DIRECTORY) + "/api-ports.json")' \
-  "$OCC_INPUT_DIRECTORY/control-plane-kube-api-egress.yaml"
+# The chart requires an Agent DNS suffix that shares the Console's cookie
+# scope, even with the launcher off. Keep a domain that values.yaml already
+# sets; otherwise use agents.<Console parent>.
+if [[ "$values_copied" == true ]] ||
+  ! yq -e '(.agentNativeAdmin.domain // "") != ""' "$OCC_INPUT_DIRECTORY/values.yaml" >/dev/null 2>&1; then
+  yq -i '.agentNativeAdmin.domain = (.auth.baseUrl | sub("^https://"; "") |
+    sub("[:/].*$"; "") | sub("^[^.]+[.]"; "agents."))' "$OCC_INPUT_DIRECTORY/values.yaml"
+fi
 
 if [[ "$mode" == refresh ]]; then
   checksum=$(sha256sum "$OCC_INPUT_DIRECTORY/installation.yaml" | cut -d ' ' -f 1)
   yq -i ".controlPlane.installationChecksum = \"$checksum\"" "$OCC_INPUT_DIRECTORY/values.yaml"
   printf 'Refreshed discovered addresses and egress inputs; routing, API clients, trusted-proxy preset, and admin-launcher settings were preserved.\n'
 else
-  printf 'Prepared private Helm, Installation, bootstrap PVC, and egress policy inputs.\n'
+  printf 'Prepared private Helm, Installation, and egress policy inputs.\n'
   printf 'The OCC admin launcher starts disabled; configure it after deploying the Agent.\n'
 fi
 printf 'No cluster resources were changed.\n'
-printf 'See deploy/rhoai/README.md#other-profiles.\n'
+printf 'See deploy/rhoai/manifests/agents/native-admin.md.\n'

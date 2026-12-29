@@ -1,0 +1,15 @@
+diff --git a/deploy/runtime/Dockerfile b/deploy/runtime/Dockerfile
+index c050e9c..44622ad 100644
+--- a/deploy/runtime/Dockerfile
++++ b/deploy/runtime/Dockerfile
+@@ -183,2 +183,10 @@ RUN echo 'ff9db6abfacba1b9b8547495bdba6b6fb7c8d3f8cf598ba548c5e97b88bbe041  /tmp
+     && git apply /tmp/stock-codex-0.164.0-dependency-pin.patch
++# Fork-only OpenClaw source pins from deploy/konflux/openclaw-patches/, applied like
++# the bridge patches above. Drop each patch when OpenClaw main ships what it pins.
++COPY deploy/konflux/openclaw-patches/ /tmp/oce-fork-patches/
++RUN set -eu; \
++    for patch in /tmp/oce-fork-patches/*.patch; do \
++      [ -f "$patch" ] || continue; \
++      git apply --verbose "$patch" || { echo "$patch no longer applies. Drop it when OpenClaw main ships the fix; otherwise regenerate it (deploy/konflux/recipe-patches/README.md)." >&2; exit 1; }; \
++    done
+ COPY scripts/build-runtime-assets.ts /tmp/build-runtime-assets.ts

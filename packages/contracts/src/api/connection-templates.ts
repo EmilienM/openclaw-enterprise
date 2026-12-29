@@ -1,138 +1,185 @@
 import { Type } from "typebox";
-import { oauthScopeTokenPattern, staticKeyHttpMethodPattern } from "../connection-templates.ts";
-import { RequestId, NamespaceId, ConnectionTemplateId } from "./common.ts";
+import { STANDARD_HTTP_METHODS, explicitHttpMethodPattern } from "../connection-templates.ts";
+import { ConnectionTemplateId, Meta, NamespaceId } from "./common.ts";
+import { HttpsUrl, OAuthScope } from "./oauth.ts";
 
-export { ConnectionTemplateId } from "./common.ts";
-
-const HttpsUrl = Type.String({ maxLength: 2048, pattern: "^https://[^\\s/]" });
-export const OAuthScope = Type.String({
-  minLength: 1,
-  maxLength: 512,
-  pattern: oauthScopeTokenPattern.source,
+const ConnectionDestinationMethodsSchema = Type.Array(Type.Enum(STANDARD_HTTP_METHODS), {
+  minItems: 1,
+  maxItems: STANDARD_HTTP_METHODS.length,
+  uniqueItems: true,
+  description:
+    "Optional standard uppercase HTTP methods permitted on a manual OAuth destination. Omit for Plugin-only OAuth templates.",
 });
 
+const Destination = {
+  host: Type.String({ minLength: 1, maxLength: 253 }),
+  port: Type.Integer({ minimum: 1, maximum: 65535 }),
+  path: Type.String({ minLength: 1, maxLength: 512, pattern: "^/" }),
+};
+const strict = { additionalProperties: false };
 const ConnectionEndpointSchema = Type.Object(
   {
-    host: Type.String({ minLength: 1, maxLength: 253 }),
-    port: Type.Optional(Type.Integer({ minimum: 1, maximum: 65535 })),
-    path: Type.Optional(Type.String({ minLength: 1, maxLength: 512, pattern: "^/" })),
+    ...Destination,
+    port: Type.Optional(Destination.port),
+    path: Type.Optional(Destination.path),
+    methods: Type.Optional(ConnectionDestinationMethodsSchema),
   },
-  { additionalProperties: false },
+  strict,
 );
-
-const StaticKeyDestinationsSchema = Type.Array(
+const ExplicitDestinationsSchema = Type.Array(
   Type.Object(
     {
-      host: Type.String({ minLength: 1, maxLength: 253 }),
-      port: Type.Integer({ minimum: 1, maximum: 65535 }),
-      path: Type.String({ minLength: 1, maxLength: 512, pattern: "^/" }),
-      method: Type.String({
-        minLength: 1,
-        maxLength: 16,
-        pattern: staticKeyHttpMethodPattern.source,
+      ...Destination,
+      methods: Type.Array(Type.String({ pattern: explicitHttpMethodPattern.source }), {
+        minItems: 1,
+        maxItems: 128,
+        uniqueItems: true,
+        description:
+          "Explicit uppercase HTTP methods. The Template can authorize up to 128 requests in total.",
       }),
     },
-    { additionalProperties: false },
+    strict,
   ),
   { minItems: 1, maxItems: 128 },
 );
 
 export const ConnectionDestinationsSchema = Type.Array(
   Type.Object(
-    { host: Type.String(), port: Type.Integer(), path: Type.String() },
+    {
+      host: Type.String(),
+      port: Type.Integer(),
+      path: Type.String(),
+      methods: Type.Optional(ConnectionDestinationMethodsSchema),
+    },
     { additionalProperties: false },
   ),
   { minItems: 1 },
 );
 
-const Meta = Type.Object(
-  { requestId: RequestId, redirectUri: Type.Optional(Type.String()) },
-  { additionalProperties: false },
-);
-const OAuthClientId = Type.String({
-  pattern: "^ccr_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
-});
 const DisplayName = Type.String({ minLength: 1, maxLength: 200 });
-const ClientSecret = Type.String({ minLength: 1, maxLength: 4096, writeOnly: true });
-const AuthMethod = Type.Union([
-  Type.Literal("none"),
-  Type.Literal("client_secret_basic"),
-  Type.Literal("client_secret_post"),
-]);
 const Scopes = Type.Array(OAuthScope, {
   uniqueItems: true,
   description:
-    "Scopes approved by the administrator. An empty list leaves scope selection to the account owner and provider.",
+    "Manual Templates request all listed scopes. MCP Templates limit scope selection to this list. An empty list sets no Template limit. The account owner must include any scopes required by the resource.",
 });
 const Parameters = Type.Record(
   Type.String({ minLength: 1, maxLength: 128 }),
   Type.String({ maxLength: 1024 }),
   { maxProperties: 32 },
 );
+const authorizationCode = Type.Literal("authorization_code");
 const fields = {
+  grantType: authorizationCode,
   scopes: Scopes,
   authorizationParameters: Type.Optional(Parameters),
-  oauthClientId: Type.Optional(OAuthClientId),
 };
-const staticBearer = {
-  mode: Type.Literal("static_bearer"),
-  destinations: StaticKeyDestinationsSchema,
+const explicitTemplate = {
+  mode: Type.Union([Type.Literal("static"), Type.Literal("gcp-workload-identity")]),
+  destinations: ExplicitDestinationsSchema,
 };
 const manual = {
-  mode: Type.Literal("manual"),
+  setup: Type.Literal("manual"),
+  useSharedCallback: Type.Optional(
+    Type.Boolean({
+      default: false,
+      description:
+        "Use /oauth/callback. Every authorization response, including errors, must then include an iss parameter that exactly matches the issuer. By default OCC derives the callback from the issuer, authorization URL and token URL.",
+    }),
+  ),
   issuer: HttpsUrl,
   authorizationUrl: HttpsUrl,
   tokenUrl: HttpsUrl,
   revocationUrl: Type.Optional(HttpsUrl),
-  destinations: Type.Array(ConnectionEndpointSchema, { minItems: 1 }),
 };
-const mcp = { mode: Type.Literal("mcp_discovery"), serverUrl: HttpsUrl, issuer: HttpsUrl };
-const strict = { additionalProperties: false };
+const mcp = { setup: Type.Literal("mcp_discovery"), serverUrl: HttpsUrl, issuer: HttpsUrl };
+const serverScopes = {
+  serverUrl: HttpsUrl,
+  scopes: Type.Array(OAuthScope, { minItems: 1, uniqueItems: true }),
+};
+const sharedMcp = {
+  grantType: authorizationCode,
+  setup: Type.Literal("mcp_discovery"),
+  issuer: HttpsUrl,
+  authorizationParameters: Type.Optional(Parameters),
+  mcpServers: Type.Array(Type.Object(serverScopes, strict), {
+    minItems: 2,
+    maxItems: 16,
+    description:
+      "The Installation administrator approves these MCP servers to share an OAuth grant. A selected scope includes every server that lists it. Each selected server can receive the token with all granted scopes.",
+  }),
+};
+const expectedVersion = Type.Integer({ minimum: 1 });
 const create = { displayName: DisplayName, namespaceId: Type.Optional(NamespaceId) };
 const rename = { displayName: Type.Optional(DisplayName) };
+const jwtBearer = Type.Object(
+  {
+    grantType: Type.Literal("jwt_bearer"),
+    setup: Type.Literal("manual"),
+    tokenUrl: HttpsUrl,
+    audience: Type.String({ minLength: 1, pattern: "\\S" }),
+    subjectMode: Type.Union([Type.Literal("client"), Type.Literal("omit")]),
+    scopePlacement: Type.Union([Type.Literal("form"), Type.Literal("jwt")]),
+    scopes: Type.Array(OAuthScope, { uniqueItems: true }),
+  },
+  { ...strict, title: "JWT Bearer" },
+);
+const manualTemplate = {
+  mode: Type.Literal("oauth"),
+  oauthMetadata: Type.Object({ ...fields, ...manual }, strict),
+  destinations: Type.Array(ConnectionEndpointSchema, { minItems: 1 }),
+};
+const signingTemplate = { ...manualTemplate, oauthMetadata: jwtBearer };
+const singleServer = {
+  mode: Type.Literal("oauth"),
+  oauthMetadata: Type.Object({ ...fields, ...mcp }, strict),
+};
+const sharedServers = {
+  mode: Type.Literal("oauth"),
+  oauthMetadata: Type.Object(sharedMcp, strict),
+};
 export const CreateConnectionTemplateBody = Type.Union([
   Type.Object(
-    {
-      ...create,
-      ...staticBearer,
-    },
-    strict,
+    { ...create, ...explicitTemplate },
+    { ...strict, title: "Static key or Google workload identity" },
   ),
-  Type.Object({ ...create, ...fields, ...manual }, strict),
-  Type.Object({ ...create, ...fields, ...mcp }, strict),
+  Type.Object({ ...create, ...manualTemplate }, { ...strict, title: "Manual OAuth" }),
+  Type.Object({ ...create, ...signingTemplate }, { ...strict, title: "JWT Bearer" }),
+  Type.Object({ ...create, ...singleServer }, { ...strict, title: "OAuth via MCP discovery" }),
+  Type.Object(
+    { ...create, ...sharedServers },
+    { ...strict, title: "OAuth with multiple MCP servers" },
+  ),
 ]);
 export const UpdateConnectionTemplateBody = Type.Union([
-  Type.Object({ displayName: DisplayName }, strict),
+  Type.Object({ displayName: DisplayName }, { ...strict, title: "Rename only" }),
   Type.Object(
-    {
-      ...rename,
-      ...staticBearer,
-    },
-    strict,
+    { ...rename, ...explicitTemplate },
+    { ...strict, title: "Static key or Google workload identity" },
   ),
-  Type.Object({ ...rename, ...fields, ...manual }, strict),
-  Type.Object({ ...rename, ...fields, ...mcp }, strict),
+  Type.Object(
+    { ...rename, ...manualTemplate, expectedVersion: Type.Optional(expectedVersion) },
+    { ...strict, title: "Manual OAuth" },
+  ),
+  Type.Object(
+    { ...rename, ...signingTemplate, expectedVersion: Type.Optional(expectedVersion) },
+    { ...strict, title: "JWT Bearer" },
+  ),
+  Type.Object(
+    { ...rename, ...singleServer, expectedVersion: Type.Optional(expectedVersion) },
+    { ...strict, title: "OAuth via MCP discovery" },
+  ),
+  Type.Object(
+    { ...rename, ...sharedServers, expectedVersion },
+    { ...strict, title: "OAuth with multiple MCP servers" },
+  ),
 ]);
+export type CreateConnectionTemplateInput = Type.Static<typeof CreateConnectionTemplateBody>;
+export type UpdateConnectionTemplateInput = Type.Static<typeof UpdateConnectionTemplateBody>;
+
 export const ConnectionTemplateParams = Type.Object(
   { connectionTemplateId: ConnectionTemplateId },
   strict,
 );
-export const OAuthClientParams = Type.Object({ oauthClientId: OAuthClientId }, strict);
-const registration = {
-  displayName: DisplayName,
-  clientId: Type.String({ minLength: 1, maxLength: 256 }),
-  tokenEndpointAuthMethod: AuthMethod,
-};
-export const CreateOAuthClientBody = Type.Object(
-  {
-    ...registration,
-    connectionTemplateId: ConnectionTemplateId,
-    connectionTemplateVersion: Type.Integer({ minimum: 1 }),
-    clientSecret: Type.Optional(ClientSecret),
-  },
-  strict,
-);
-export const RotateOAuthClientSecretBody = Type.Object({ clientSecret: ClientSecret }, strict);
 export const DiscoverTemplateBody = Type.Object(
   { serverUrl: HttpsUrl, issuer: Type.Optional(HttpsUrl) },
   strict,
@@ -151,18 +198,7 @@ const Observed = Type.Object(
     registrationUrl: Type.Optional(HttpsUrl),
     supportedScopes: Type.Optional(Type.Array(OAuthScope)),
     tokenEndpointAuthMethods: Type.Optional(Type.Array(Type.String())),
-  },
-  strict,
-);
-const publicClient = Type.Object(
-  {
-    ...registration,
-    namespaceId: Type.Optional(NamespaceId),
-    issuer: HttpsUrl,
-    tokenUrl: HttpsUrl,
-    revocationUrl: Type.Optional(HttpsUrl),
-    id: OAuthClientId,
-    createdAt: Type.String(),
+    authorizationResponseIssParameterSupported: Type.Optional(Type.Boolean()),
   },
   strict,
 );
@@ -171,31 +207,66 @@ export const OAuthConnectionTemplateVersionSchema = Type.Object(
     templateId: ConnectionTemplateId,
     version: Type.Integer({ minimum: 1 }),
     createdAt: Type.String(),
-    mode: Type.Union([Type.Literal("manual"), Type.Literal("mcp_discovery")]),
-    issuer: HttpsUrl,
-    authorizationUrl: HttpsUrl,
-    tokenUrl: HttpsUrl,
-    revocationUrl: Type.Optional(HttpsUrl),
+    mode: Type.Literal("oauth"),
+    oauthMetadata: Type.Object(
+      {
+        grantType: authorizationCode,
+        setup: Type.Union([Type.Literal("manual"), Type.Literal("mcp_discovery")]),
+        issuer: HttpsUrl,
+        authorizationUrl: HttpsUrl,
+        tokenUrl: HttpsUrl,
+        revocationUrl: Type.Optional(HttpsUrl),
+        scopes: Scopes,
+        authorizationParameters: Parameters,
+        mcp: Type.Optional(Type.Object({ serverUrl: HttpsUrl, resource: HttpsUrl }, strict)),
+        mcpServers: Type.Optional(
+          Type.Array(
+            Type.Object(
+              { ...serverScopes, resource: HttpsUrl, requestedScopes: Type.Array(OAuthScope) },
+              strict,
+            ),
+          ),
+        ),
+        observed: Type.Optional(Observed),
+        useSharedCallback: Type.Boolean({
+          readOnly: true,
+          description:
+            "Whether this version uses /oauth/callback and requires a matching iss parameter on every response, including errors. Manual Templates use the saved choice. For configured MCP Templates, discovery determines whether the issuer supports iss.",
+        }),
+        configured: Type.Boolean({
+          readOnly: true,
+          description:
+            "Whether this version has a callback policy. If false, an administrator must save the Template settings before anyone can start consent.",
+        }),
+        redirectUri: Type.Optional(
+          Type.String({
+            readOnly: true,
+            description:
+              "Register this exact callback URI with the authorization server. OCC supplies it for configured Templates when it has a public origin.",
+          }),
+        ),
+      },
+      strict,
+    ),
     destinations: ConnectionDestinationsSchema,
-    scopes: Scopes,
-    authorizationParameters: Parameters,
-    oauthClientId: Type.Optional(OAuthClientId),
-    mcp: Type.Optional(Type.Object({ serverUrl: HttpsUrl, resource: HttpsUrl }, strict)),
-    observed: Type.Optional(Observed),
   },
   { $id: "OAuthConnectionTemplateVersion", title: "OAuth connection template version", ...strict },
 );
-export const StaticKeyConnectionTemplateVersionSchema = Type.Object(
+export const JwtBearerConnectionTemplateVersionSchema = Type.Object(
+  { ...OAuthConnectionTemplateVersionSchema.properties, oauthMetadata: jwtBearer },
+  { ...strict, $id: "JwtBearerConnectionTemplateVersion", title: "JWT Bearer template version" },
+);
+export const ExplicitMethodsConnectionTemplateVersionSchema = Type.Object(
   {
-    ...staticBearer,
+    ...explicitTemplate,
     templateId: ConnectionTemplateId,
     version: Type.Integer({ minimum: 1 }),
     createdAt: Type.String(),
   },
   {
     ...strict,
-    $id: "StaticKeyConnectionTemplateVersion",
-    title: "Static-key connection template version",
+    $id: "ExplicitMethodsConnectionTemplateVersion",
+    title: "Template version (static key or Google workload identity)",
   },
 );
 export const ConnectionTemplateSchema = Type.Object(
@@ -204,7 +275,8 @@ export const ConnectionTemplateSchema = Type.Object(
     id: ConnectionTemplateId,
     current: Type.Union([
       Type.Ref("OAuthConnectionTemplateVersion"),
-      Type.Ref("StaticKeyConnectionTemplateVersion"),
+      Type.Ref("JwtBearerConnectionTemplateVersion"),
+      Type.Ref("ExplicitMethodsConnectionTemplateVersion"),
     ]),
     createdAt: Type.String(),
   },
@@ -214,11 +286,6 @@ const template = Type.Ref("ConnectionTemplate");
 export const ConnectionTemplateResponse = Type.Object({ data: template, meta: Meta }, strict);
 export const ConnectionTemplateListResponse = Type.Object(
   { data: Type.Array(template), meta: Meta },
-  strict,
-);
-export const OAuthClientResponse = Type.Object({ data: publicClient, meta: Meta }, strict);
-export const OAuthClientListResponse = Type.Object(
-  { data: Type.Array(publicClient), meta: Meta },
   strict,
 );
 export const DiscoverTemplateResponse = Type.Object({ data: Observed, meta: Meta }, strict);

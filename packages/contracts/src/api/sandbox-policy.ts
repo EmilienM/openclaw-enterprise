@@ -1,7 +1,22 @@
-import { DriverConfigurationDescriptorSchema } from "./driver-configurations.ts";
+import {
+  configurationValidationResponse,
+  DriverConfigurationDescriptorSchema,
+} from "./driver-configurations.ts";
 import { Type } from "typebox";
-import { AgentId, NamespaceId, RevisionId, Meta } from "./common.ts";
-import { SandboxNetworkGrantSchema, SandboxNetworkGrantsSchema } from "../sandbox-policy.ts";
+import {
+  AgentId,
+  NamespaceId,
+  RevisionId,
+  Meta,
+  SandboxPolicyVersion,
+  RepositoryNetworkGrantSchema,
+} from "./common.ts";
+import { maxRepositoryNetworkGrants } from "../repository-network-policy.ts";
+import {
+  SandboxNetworkAdditionsSchema,
+  SandboxNetworkGrantSchema,
+  SandboxNetworkGrantsSchema,
+} from "../sandbox-policy.ts";
 
 export const SandboxPolicyParams = Type.Object(
   {
@@ -20,7 +35,6 @@ export const SandboxPolicyRevisionParams = Type.Object(
   { additionalProperties: false },
 );
 
-export const SandboxPolicyVersion = Type.Integer({ minimum: 1, maximum: 2147483647 });
 export const SandboxPolicyApplicationSchema = Type.Object(
   {
     id: Type.String({ format: "uuid" }),
@@ -69,9 +83,14 @@ export const SandboxPolicyViewResponse = Type.Object(
         editingEnabled: Type.Boolean(),
         protectedExecution: Type.Boolean({
           description:
-            "True while the active revision or the next deploy runs under protected execution. Saving network policy additions is then refused with SANDBOX_POLICY_PROTECTED_EXECUTION; saving an empty policy stays allowed.",
+            "True when the active revision requires a new deployment to apply network additions.",
         }),
         ceiling: SandboxNetworkGrantsSchema,
+        repositoryNetworkPolicyCeiling: Type.Array(RepositoryNetworkGrantSchema, {
+          description:
+            "Repository access levels the current policy owner approved for this Namespace when the view was generated.",
+          maxItems: maxRepositoryNetworkGrants,
+        }),
         defaults: Type.Union([Type.Null(), Type.Record(Type.String(), Type.Unknown())]),
         defaultsRevisionId: Type.Optional(RevisionId),
         deployedPolicyVersion: Type.Optional(
@@ -85,14 +104,20 @@ export const SandboxPolicyViewResponse = Type.Object(
         capability: Type.Union([
           Type.Null(),
           Type.Object(
-            { wildcards: Type.Boolean(), portRanges: Type.Boolean(), live: Type.Boolean() },
+            {
+              distinguishesExecutable: Type.Boolean({
+                description: "When false, the Sandbox supports only whole-Agent additions (/**).",
+              }),
+              wildcards: Type.Boolean(),
+              portRanges: Type.Boolean(),
+              live: Type.Boolean(),
+            },
             { additionalProperties: false },
           ),
         ]),
         unavailableReason: Type.Optional(
           Type.String({
-            description:
-              "Why per-Agent network policy is unavailable, when capability is null: the sentence the save, validate, apply and editing refusals give.",
+            description: "Why per-Agent network policy is unavailable when capability is null.",
           }),
         ),
       },
@@ -105,23 +130,53 @@ export const SandboxPolicyViewResponse = Type.Object(
 export type SandboxPolicyViewWire = Type.Static<typeof SandboxPolicyViewResponse>["data"];
 
 export const SandboxPolicyUpdateBody = Type.Object(
-  { expectedVersion: SandboxPolicyVersion, additions: SandboxNetworkGrantsSchema },
+  {
+    expectedVersion: SandboxPolicyVersion,
+    additions: SandboxNetworkAdditionsSchema,
+  },
   { additionalProperties: false },
 );
 export const SandboxPolicyValidateBody = Type.Object(
   { expectedVersion: SandboxPolicyVersion, additions: Type.Unknown() },
   { additionalProperties: false },
 );
+export const SandboxPolicyValidateResponse = configurationValidationResponse(
+  Type.Object(
+    {
+      additions: SandboxNetworkGrantsSchema,
+      restrictions: Type.Array(
+        Type.Object(
+          {
+            host: Type.String(),
+            port: Type.Integer({ minimum: 1, maximum: 65535 }),
+            requests: Type.Array(
+              Type.Object(
+                { method: Type.String(), path: Type.String() },
+                { additionalProperties: false },
+              ),
+            ),
+          },
+          { additionalProperties: false },
+        ),
+        {
+          description:
+            "Model and direct API bindings restrict these ports without changing saved additions. The requests list is empty when you cannot read the binding details.",
+        },
+      ),
+    },
+    { additionalProperties: false },
+  ),
+);
 export const SandboxPolicyApplyBody = Type.Object(
   {
     expectedVersion: SandboxPolicyVersion,
     revisionId: RevisionId,
-    additions: Type.Optional(SandboxNetworkGrantsSchema),
+    additions: Type.Optional(SandboxNetworkAdditionsSchema),
   },
   {
     additionalProperties: false,
     description:
-      "Omit additions to apply the saved version. Supply the complete additions array (empty to clear) to save the next version and queue its application in one transaction.",
+      "Omit additions to apply the saved version. Supply the complete additions array (empty to clear) to save the next version and queue its application in one transaction. If the active revision has a repository network policy, this operation returns HTTP 409. Deploy a new revision to apply the saved additions.",
   },
 );
 export const SandboxPolicyEditingBody = Type.Object(
@@ -155,5 +210,35 @@ export const SandboxPolicyRecommendationsResponse = Type.Object(
     ),
     meta: Meta,
   },
+  { additionalProperties: false },
+);
+
+export const InstallationSandboxNetworkPolicyCeilingSchema = Type.Object(
+  {
+    installationId: Type.String(),
+    version: SandboxPolicyVersion,
+    rules: SandboxNetworkGrantsSchema,
+    updatedAt: Type.String(),
+    updatedBy: Type.String(),
+  },
+  { additionalProperties: false },
+);
+export const InstallationSandboxNetworkPolicyCeilingResponse = Type.Object(
+  {
+    data: InstallationSandboxNetworkPolicyCeilingSchema,
+    meta: Meta,
+  },
+  { additionalProperties: false },
+);
+export const InstallationSandboxNetworkPolicyCeilingUpdateBody = Type.Object(
+  {
+    expectedVersion: SandboxPolicyVersion,
+    rules: SandboxNetworkGrantsSchema,
+  },
+  { additionalProperties: false },
+);
+
+export const InstallationSandboxNetworkPolicyCeilingValidateBody = Type.Object(
+  { expectedVersion: SandboxPolicyVersion, rules: Type.Unknown() },
   { additionalProperties: false },
 );

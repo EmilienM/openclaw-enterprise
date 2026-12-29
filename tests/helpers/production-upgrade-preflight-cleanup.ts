@@ -63,6 +63,21 @@ type FixtureOptions = {
     uid?: string;
   };
   preflightResults?: { api?: PreflightResult; worker: PreflightResult };
+  environment?: NodeJS.ProcessEnv;
+};
+
+// Cases whose Job child or dependency never goes away end at the cleanup's own 30 s
+// deadline. Bash imports this sleep function from the environment: each one-second poll
+// in cleanup_preflight sleeps 0.1 s and moves the script's SECONDS clock 10 s ahead, so
+// the unchanged deadline check passes after three polls instead of 30 s of waiting.
+// The function shadows the fixture's PATH sleep shim and reaches it through
+// `command sleep`, so every other sleep runs as before. It depends on the cleanup
+// polling with exactly `sleep 1` on the script's SECONDS clock inside
+// cleanup_preflight: if that interval or clock changes, these four cases silently
+// wait the real 30 s again. They stay correct; they are only slow.
+const fastCleanupDeadline = {
+  "BASH_FUNC_sleep%%":
+    '() { if [[ ${FUNCNAME[1]-} == cleanup_preflight && $* == 1 ]]; then SECONDS=$((SECONDS + 10)); set -- 0.1; fi; command sleep "$@"; }',
 };
 
 type UpgradeFixture = {
@@ -70,7 +85,8 @@ type UpgradeFixture = {
   evidence: string;
   commands: string[];
   run(...args: string[]): Promise<unknown>;
-  cleanup(...args: string[]): Promise<unknown>;
+  cleanup(...args: string[]): Promise<{ stderr: string }>;
+  cleanupWithBrokenStderr(...args: string[]): Promise<unknown>;
   state(): Promise<RecoveryState>;
   events(): Promise<string[]>;
 };
@@ -169,6 +185,20 @@ async function assertCleanupOmitsMarker(evidence: string, marker: string) {
   }
 }
 
+async function readCleanupResults(evidence: string) {
+  const attempts = (await readdir(evidence, { withFileTypes: true })).filter(
+    (entry) => entry.isDirectory() && entry.name.startsWith("preflight-cleanup."),
+  );
+  return Promise.all(
+    attempts.map(async (attempt) => {
+      const result: unknown = JSON.parse(
+        await readFile(join(evidence, attempt.name, "preflight-cleanup-result.json"), "utf8"),
+      );
+      return result;
+    }),
+  );
+}
+
 export function registerPreflightCleanupTests(
   fixture: (t: TestContext, options: FixtureOptions) => Promise<UpgradeFixture>,
 ): void {
@@ -196,7 +226,9 @@ export function registerPreflightCleanupTests(
       assert.equal(original.length, 5);
       const lock = statSync(join(f.evidence, ".upgrade-lock"));
       const before = f.commands.length;
-      await f.cleanup(...settlement);
+      const cleanup = await f.cleanup(...settlement);
+      assert.match(cleanup.stderr, /recorded preflight Kubernetes resources are gone/);
+      assert.match(cleanup.stderr, /This does not authorize upgrade resume/);
       const preflight = requireRecoveryPreflight(await f.state());
       for (const kind of ["jobs", "pods", "secrets", "networkpolicies"] as const) {
         assert.deepEqual(preflight[kind], {});
@@ -208,8 +240,14 @@ export function registerPreflightCleanupTests(
       assert.equal(existsSync(join(f.evidence, "startup-preflight-passed")), false);
       assert.equal(existsSync(join(f.evidence, "completed")), false);
       assert.deepEqual(await f.events(), [], "cleanup never deploys or stops writers");
-      // Already-absent originals are a successful retry, not a new create.
-      await f.cleanup(...settlement);
+      // An already-absent retry writes its own result even if the stderr reader is gone.
+      if (mode === "interrupt-hard") {
+        await f.cleanupWithBrokenStderr(...settlement);
+      } else {
+        await f.cleanup(...settlement);
+      }
+      const complete = { version: 1, complete: true, unknown: [] };
+      assert.deepEqual(await readCleanupResults(f.evidence), [complete, complete]);
       assert.equal(
         list(requireRecoveryPreflight(await f.state()).deleted, "preflight deletions").length,
         5,
@@ -259,6 +297,10 @@ export function registerPreflightCleanupTests(
     // Job. Neither that absence nor a live GET authorizes adopting the lost ACK.
     const failure = await runForFailure({ run: (...args) => f.cleanup(...args) }, ...settlement);
     assert.equal(failure.code, 1);
+    assert.match(failure.stderr, /preflight cleanup is incomplete/);
+    assert.deepEqual(await readCleanupResults(f.evidence), [
+      { version: 1, complete: false, unknown: [".:worker"] },
+    ]);
     const after = requireRecoveryPreflight(await f.state());
     assert.deepEqual(after.jobs, original.jobs);
     assert.deepEqual(after.pods, original.pods);
@@ -350,6 +392,7 @@ export function registerPreflightCleanupTests(
       controllerOnly: true,
       preflightPolicy: true,
       preflightFault: { target: "secret", mode: "interrupt" },
+      environment: fastCleanupDeadline,
     });
     await runForFailure(f, "--preflight-only");
     const path = join(f.directory, "state.json");
@@ -420,6 +463,7 @@ export function registerPreflightCleanupTests(
       controllerOnly: true,
       preflightPolicy: true,
       preflightFault: { target: "api", mode: "absent-job-retained-child" },
+      environment: fastCleanupDeadline,
     });
     // The Job's NotFound reply does not establish that its original Pod stopped.
     const failure = await runForFailure(f, "--preflight-only");
@@ -462,6 +506,7 @@ export function registerPreflightCleanupTests(
       controllerOnly: true,
       preflightPolicy: true,
       preflightFault: { target: "secret", mode: "retained-dependency" },
+      environment: fastCleanupDeadline,
     });
     const failure = await runForFailure(f, "--preflight-only");
     assert.match(failure.stderr, /startup preflight cleanup is incomplete/);
@@ -917,6 +962,7 @@ export function registerPreflightCleanupTests(
       controllerOnly: true,
       preflightPolicy: true,
       preflightFault: { target: "api", mode: "retained-child" },
+      environment: fastCleanupDeadline,
     });
     const failure = await runForFailure(f, "--preflight-only");
     assert.equal(failure.code, 1);

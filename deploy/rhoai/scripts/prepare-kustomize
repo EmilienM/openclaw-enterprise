@@ -8,13 +8,11 @@ OCC_INPUT_DIRECTORY=$(cd "$OCC_INPUT_DIRECTORY" && pwd -P)
 case "$OCC_INPUT_DIRECTORY/" in
   "$repository/"*) echo 'Keep deployment inputs outside the checkout.' >&2; exit 1 ;;
 esac
-stage=${1:?Usage: prepare-kustomize operators|database|admission|openshell|control-plane|routing|control-ui|control-ui-access}
+stage=${1:?Usage: prepare-kustomize operators|database|admission|openshell|control-plane|routing}
 source="$repository/manifests/openshift"
 case "$stage" in
   operators|database|admission|openshell|routing) inputs=() ;;
-  control-plane) inputs=(bootstrap-pvc.yaml control-plane-postgres-egress.yaml control-plane-kube-api-egress.yaml console-route.yaml) ;;
-  control-ui) inputs=(control-ui-oauth-proxy.yaml) ;;
-  control-ui-access) inputs=(control-ui-access.yaml) ;;
+  control-plane) inputs=(control-plane-postgres-egress.yaml console-route.yaml) ;;
   *) echo "Unknown OpenShift stage: $stage" >&2; exit 1 ;;
 esac
 base="$OCC_INPUT_DIRECTORY/kustomize/base/$stage"
@@ -59,8 +57,7 @@ for index, resource in enumerate(inputs):
         base for base in bases
         if base['apiVersion'] == resource['apiVersion']
         and base['kind'] == resource['kind']
-        and (stage == 'control-ui-access'
-             or base['metadata']['name'] == resource['metadata']['name'])
+        and base['metadata']['name'] == resource['metadata']['name']
     ]
     if len(matches) != 1:
         raise SystemExit('Private input must identify exactly one base resource.')
@@ -69,9 +66,8 @@ for index, resource in enumerate(inputs):
     group, _, version = base['apiVersion'].rpartition('/')
     name = f'private-resource-{index}.yaml'
     write_yaml(name, [{'op': 'replace', 'path': '', 'value': resource}])
-    target = {'group': group, 'version': version, 'kind': base['kind']}
-    if stage != 'control-ui-access':
-        target['name'] = base['metadata']['name']
+    target = {'group': group, 'version': version, 'kind': base['kind'],
+              'name': base['metadata']['name']}
     patches.append({'path': name, 'target': target})
 configuration = {'apiVersion': 'kustomize.config.k8s.io/v1beta1', 'kind': 'Kustomization',
                  'resources': [f'../../../base/{stage}'], 'patches': patches}

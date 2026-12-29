@@ -49,8 +49,17 @@ at 390.
 15. Open **Pages / Agent detail / New version failed, deploy again** at 390.
     Deploy again (filled) and Open v7 Logs (edged) stack, each the block's
     full width and at least 44 px tall. Any status block's actions stack this
-    way under 520 px. In **New version failed, viewer cannot edit**, Open v7
-    Logs is the only action and the filled one.
+    way under 520 px. In **New version failed, viewer cannot edit**, the
+    viewer cannot read logs or runtime status. Check that recovery says whom
+    to ask about logs and offers no Logs link. In **New version failed, viewer
+    may deploy**, **Open draft** is the only recovery action. Press Tab to
+    reach it, then Enter to open the draft.
+    In **New version failed, viewer may inspect runtime status** at 1440 and
+    390, check that recovery says who can deploy after the fix and whom to
+    ask about logs. Use Tab and Enter to
+    open **View v7 runtime status in Logs**, go Back and open it again. Check
+    that v7’s simulated runtime status appears both times while log text
+    remains unavailable.
 16. Open **Pages / Agent detail / New version failed, protected admission
     changed** and **New version failed, stored records inconsistent**. Each
     message ends with its own step and no logs advice after it. The first
@@ -70,11 +79,68 @@ at 390.
     (`pages-agent-detail--deployment-failed-codex-requirements-size`): the remedy
     names the 1 MiB limit and asks the policy owner to reduce the document.
 
+19. Open **Pages / Agent detail / New version failed, Gateway credential delivery refused**
+    (`pages-agent-detail--deployment-failed-gateway-credential-delivery`). Confirm
+    the failure asks a platform operator to check the worker diagnostic. Open
+    **v7 Logs** and confirm v7 remains selected. This is simulated UI evidence.
+
+20. Open **Pages / Agent detail / New version failed, immutable configuration changed**
+    (`pages-agent-detail--deployment-failed-snapshot-conflict`). At 1440 and 390,
+    confirm the message ends with "Deploy a new version." and no logs advice
+    follows it. Select **Deploy again** (filled): the draft opens with
+    **Deploy new version** focused, and no deployment is submitted. This is
+    simulated UI evidence.
+
+21. Open **Pages / Agent detail / New version failed, invalid Gateway configuration**
+    (`pages-agent-detail--deployment-failed-gateway-configuration`). At 1440 and 390,
+    confirm the message shows `INVALID_GATEWAY_CONFIGURATION` and the
+    saved-Configuration remedy without appended generic logs advice, and that the
+    recovery block offers **Open v7 Logs** without **Deploy again**. Select
+    **Open v7 Logs** and confirm v7 stays selected with no deployment submitted.
+    This is simulated UI evidence.
+
+## Check Namespace provisioning on the Agents page
+
+1. Open **Pages / Agents / Empty, Namespace still provisioning** at 1440 and
+   390. Check that the progress icon spins and **Create Agent** is available
+   for drafts. With reduced motion enabled, the progress icon stays still.
+2. Open **About Namespace provisioning** by click, tap, or Enter. Check that
+   setup and draft limits fit in the help panel. Press Escape to close it and
+   return focus to the help button.
+3. Open **Pages / Agents / Namespace becomes ready**. Keep focus in
+   **Search Agents**. After about 20 seconds, the amber progress icon changes
+   to a green checkmark and the help button disappears. Search keeps its text
+   and focus. The story simulates API status updates.
+4. Open **Pages / Agents / Namespace becomes ready on return**. With focus
+   on the help button, switch away and return before the first poll. The
+   foreground recheck rebuilds the list and focuses **Search Agents**.
+
+## Check progress indicators
+
+1. Open **Pages / Namespaces / Namespace creation progress** at 1440 and 390.
+   Start a new Namespace named Support. Check the spinner on **Creating…**.
+   When creation is confirmed, select **Done** and check the new row's
+   **Provisioning** badge. Compare it with a **Ready** row.
+2. Open **Pages / Namespaces / Delete request pending** and check
+   **Deleting…** in the confirmation. Open **Delete outcome unknown** and
+   check that **Status unknown** has no spinner and the row offers
+   **Refresh status**.
+3. Open **Pages / Create Agent / Create pending** and **Pages / Agent detail /
+   Deployment in progress**. Check the spinner beside the request status.
+   In **New version in progress, then current**, check that the latest
+   deployment badge loses its spinner when it reads **Completed**.
+4. Open **Components / Stop Agent / Stop pending**. Check the spinner beside
+   **Stopping…**. Repeat a pending story with reduced motion enabled. The
+   indicator stays still and the text stays visible.
+
+These stories simulate requests and status changes.
+
 ## Check Console startup recovery
 
 At 1440 and 390, open `/console/index.html` on the built Storybook server
 directly. Block `/console/view-lifetime.mjs` for that navigation. Check that
-the startup status explains the failure and **Reload page** is beside it.
+the startup status stops spinning, explains the failure and shows **Reload
+page**.
 Unblock the request and activate **Reload page**. The entry module should
 load on the same URL and the recovery action should disappear. This static
 server does not exercise Controller sessions.

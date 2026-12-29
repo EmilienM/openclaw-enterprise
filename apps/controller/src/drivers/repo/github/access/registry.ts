@@ -4,14 +4,28 @@ import {
   parseGitHubNumericId,
   type GitHubRepositoryGrant,
 } from "./repository-grant.ts";
-import type { RepositoryGitDeliveryResolver } from "../../access/delivery.ts";
+import {
+  limitRepositoryApi,
+  repositoryGitRestOperations,
+  restrictRepositoryPullRequestCreation,
+  type RepositoryGitRestAuthority,
+} from "../../access/delivery.ts";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import type {
   AdmittedRepositoryBinding,
+  ANY_EXECUTABLE as anyExecutable,
+  CredentialInjectionRule,
+  DeploymentRequestMatch,
+  GitHubAppInstallationCredentialSource,
+  GitHubAppRepositorySelection,
   githubInstallationProfile as installationProfile,
+  maxGitHubPolicyRepositories,
+  RepositoryApiLevel,
+  RepositoryApiLimits,
   RepositoryApprovalScope,
   RepositoryBindingRequest,
+  RepositoryNetworkGrant,
 } from "@openclaw-enterprise/contracts";
 import { isGitHubProfile, type GitHubProfile } from "./types.ts";
 import {
@@ -29,15 +43,21 @@ import {
 export const GITHUB_REPOSITORY_REGISTRY_MAX_BYTES = 256 * 1024;
 // Keep the credential service's runtime boundary closed while checking the shared profile contract.
 export const githubInstallationProfile: typeof installationProfile = "github-installation";
+const ANY_EXECUTABLE: typeof anyExecutable = "/**";
+const maxRepositories: typeof maxGitHubPolicyRepositories = 1000;
 
 export interface GitHubRepositoryRegistration {
   readonly repositoryRef: string;
-  readonly repositoryId: string;
+  readonly repositoryId?: string;
   readonly repository: string;
   readonly namespaces: readonly Readonly<{
     namespaceId: string;
     profiles: readonly (GitHubProfile | "github-repository")[];
     permissions?: Readonly<Record<string, string>>;
+    /** Select deployment-scoped native Git for this repository registration. */
+    nativeGit?: "v1";
+    /** Narrow the eligible REST routes for this native registration. */
+    apiLimits?: RepositoryApiLimits;
     allowStandingApproval?: true;
     pushRefAllowlist?: readonly string[];
     transport?: "git-only" | "git-and-draft-pr";
@@ -45,6 +65,7 @@ export interface GitHubRepositoryRegistration {
     /** Operator opt-out of the one-draft-per-grant limit on the OpenShell Git route
      * (finding 2147). Absent means one draft per grant. */
     draftPullLimit?: "none";
+    credentialSource?: string;
   }>[];
 }
 
@@ -59,20 +80,36 @@ export interface GitHubInstallationAccess {
 }
 
 export interface GitHubRepositoryRegistry {
+  /** Live limits change independently. The revision freezes granted routes separately. */
+  readonly live?: true;
+  readonly repositoryReads?: true;
   readonly version: 1;
   readonly backendId: string;
   readonly providerInstanceId: string;
-  readonly appId: string;
-  readonly githubInstallationId: string;
+  readonly appId?: string;
+  readonly githubInstallationId?: string;
   readonly maximumDurationSeconds: number;
   readonly allowStandingApprovals?: true;
   readonly repositories: readonly GitHubRepositoryRegistration[];
   readonly installationAccess?: GitHubInstallationAccess;
 }
 
+export function requireGitHubApp(registry: GitHubRepositoryRegistry): {
+  readonly appId: string;
+  readonly installationId: string;
+} {
+  const { appId, githubInstallationId } = registry;
+  if (appId === undefined || githubInstallationId === undefined) {
+    throw new Error("github-app-registry-required");
+  }
+  return { appId, installationId: githubInstallationId };
+}
+
 const selectorPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const sourceIdPattern = /^cs_[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const backendPattern = /^(?!\s)(?!.*\s$).{1,200}$/;
 const repositoryPattern = createRepositorySlugPattern();
+const repositoryNamePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 
 function invalid(): never {
   throw new Error("invalid-repository-registry");
@@ -159,6 +196,11 @@ function validateInstallationAccess(value: unknown): GitHubInstallationAccess {
 export function validateGitHubRepositoryRegistry(
   value: unknown,
   expectedBackendId?: string,
+  options: {
+    readonly allowNameOnlyNativeRepositories?: boolean;
+    readonly live?: boolean;
+    readonly repositoryReads?: boolean;
+  } = {},
 ): GitHubRepositoryRegistry {
   const root = object(value, [
     "version",
@@ -187,11 +229,22 @@ export function validateGitHubRepositoryRegistry(
   if (Object.hasOwn(root, "allowStandingApprovals") && root.allowStandingApprovals !== true) {
     return invalid();
   }
+  const hasApp = Object.hasOwn(root, "appId") || Object.hasOwn(root, "githubInstallationId");
+  const app = hasApp
+    ? { appId: numericId(root.appId), githubInstallationId: numericId(root.githubInstallationId) }
+    : undefined;
+  if (
+    !app &&
+    (root.allowStandingApprovals !== undefined || root.installationAccess !== undefined)
+  ) {
+    return invalid();
+  }
   const installationAccess = Object.hasOwn(root, "installationAccess")
     ? validateInstallationAccess(root.installationAccess)
     : undefined;
   let namespaceRows = installationAccess?.namespaces.length ?? 0;
-  const entries = array(root.repositories, 1000, installationAccess ? 0 : 1);
+  // Administrators can register the App before granting access to any repositories.
+  const entries = array(root.repositories, maxRepositories, 0);
   const repositories = entries.map((candidate) => {
     const entry = object(candidate, ["repositoryRef", "repositoryId", "repository", "namespaces"]);
     const namespaces = array(entry.namespaces, 128).map((candidatePolicy) => {
@@ -199,11 +252,14 @@ export function validateGitHubRepositoryRegistry(
         "namespaceId",
         "profiles",
         "permissions",
+        "nativeGit",
+        "apiLimits",
         "allowStandingApproval",
         "pushRefAllowlist",
         "transport",
         "pullRequestBase",
         "draftPullLimit",
+        "credentialSource",
       ]);
       const profiles = array(policy.profiles, 4).map(profile).sort();
       unique(profiles);
@@ -216,6 +272,18 @@ export function validateGitHubRepositoryRegistry(
               Object.hasOwn(policy, k),
             )
           : Object.hasOwn(policy, "permissions")
+      ) {
+        return invalid();
+      }
+      const apiLimits = Object.hasOwn(policy, "apiLimits")
+        ? parseApiLimits(policy.apiLimits)
+        : undefined;
+      if (apiLimits && policy.nativeGit !== "v1") {
+        return invalid();
+      }
+      if (
+        Object.hasOwn(policy, "nativeGit") &&
+        (!selected || policy.nativeGit !== "v1" || Object.hasOwn(policy, "allowStandingApproval"))
       ) {
         return invalid();
       }
@@ -271,11 +339,31 @@ export function validateGitHubRepositoryRegistry(
       ) {
         return invalid();
       }
+      const credentialSource = Object.hasOwn(policy, "credentialSource")
+        ? text(policy.credentialSource, sourceIdPattern)
+        : undefined;
+      if (
+        credentialSource === undefined
+          ? !app
+          : options.live ||
+            policy.nativeGit !== "v1" ||
+            !selected ||
+            typeof entry.repository !== "string" ||
+            !entry.repository.includes("/") ||
+            entry.repository.toLowerCase().endsWith(".git") ||
+            apiLimits !== undefined ||
+            Object.keys(permissions ?? {}).some((key) => key !== "metadata" && key !== "contents")
+      ) {
+        return invalid();
+      }
       namespaceRows += 1;
       return Object.freeze({
         namespaceId: text(policy.namespaceId),
         profiles: Object.freeze(profiles),
         ...(permissions && { permissions }),
+        ...(policy.nativeGit === "v1" && { nativeGit: "v1" as const }),
+        ...(apiLimits && { apiLimits }),
+        ...(credentialSource !== undefined && { credentialSource }),
         ...(policy.allowStandingApproval === true ? { allowStandingApproval: true as const } : {}),
         ...(pushRefAllowlist === undefined ? {} : { pushRefAllowlist }),
         ...(transport === undefined ? {} : { transport }),
@@ -285,13 +373,33 @@ export function validateGitHubRepositoryRegistry(
     });
     unique(namespaces.map((policy) => policy.namespaceId));
     namespaces.sort((a, b) => a.namespaceId.localeCompare(b.namespaceId, "en"));
-    const repository = text(entry.repository, repositoryPattern).toLowerCase();
+    const repositoryId = Object.hasOwn(entry, "repositoryId")
+      ? numericId(entry.repositoryId)
+      : undefined;
+    if (
+      repositoryId === undefined &&
+      (!options.allowNameOnlyNativeRepositories ||
+        namespaces.some(
+          (policy) =>
+            policy.profiles.length !== 1 ||
+            policy.profiles[0] !== "github-repository" ||
+            policy.nativeGit !== "v1",
+        ))
+    ) {
+      return invalid();
+    }
+    const repository =
+      repositoryId === undefined &&
+      typeof entry.repository === "string" &&
+      !entry.repository.includes("/")
+        ? text(entry.repository, repositoryNamePattern).toLowerCase()
+        : text(entry.repository, repositoryPattern).toLowerCase();
     if (repository.includes("..")) {
       return invalid();
     }
     return Object.freeze({
       repositoryRef: text(entry.repositoryRef),
-      repositoryId: numericId(entry.repositoryId),
+      ...(repositoryId === undefined ? {} : { repositoryId }),
       repository,
       namespaces: Object.freeze(namespaces),
     });
@@ -303,20 +411,91 @@ export function validateGitHubRepositoryRegistry(
     ...repositories.map((entry) => entry.repositoryRef),
     ...(installationAccess ? [installationAccess.repositoryRef] : []),
   ]);
-  unique(repositories.map((entry) => entry.repositoryId));
+  unique(
+    repositories.flatMap((entry) => (entry.repositoryId === undefined ? [] : [entry.repositoryId])),
+  );
   unique(repositories.map((entry) => entry.repository));
+  const shortNames = new Set(
+    repositories
+      .filter((entry) => !entry.repository.includes("/"))
+      .map((entry) => entry.repository),
+  );
+  if (
+    repositories.some(
+      (entry) =>
+        entry.repository.includes("/") &&
+        shortNames.has(entry.repository.slice(entry.repository.indexOf("/") + 1)),
+    )
+  ) {
+    return invalid();
+  }
   repositories.sort((a, b) => a.repositoryRef.localeCompare(b.repositoryRef, "en"));
   return Object.freeze({
     version: 1,
     backendId,
     providerInstanceId: text(root.providerInstanceId),
-    appId: numericId(root.appId),
-    githubInstallationId: numericId(root.githubInstallationId),
+    ...(options.live && { live: true as const }),
+    ...(options.live && options.repositoryReads && { repositoryReads: true as const }),
+    ...app,
     maximumDurationSeconds,
     ...(root.allowStandingApprovals === true ? { allowStandingApprovals: true as const } : {}),
     repositories: Object.freeze(repositories),
     ...(installationAccess && { installationAccess }),
   });
+}
+
+function githubRepositoryGrantRepositoryId(
+  repository: Pick<GitHubRepositoryRegistration, "repository" | "repositoryId">,
+): string {
+  return repository.repositoryId ?? `github-repository:${repository.repository}`;
+}
+
+/** Resolve an admitted GitHub binding to its unique verified repository in a Source. */
+export function resolveGitHubAdmittedRepository(
+  registry: GitHubRepositoryRegistry | undefined,
+  namespaceId: string,
+  binding: AdmittedRepositoryBinding,
+  source: Readonly<GitHubAppInstallationCredentialSource>,
+): string | undefined {
+  if (
+    !registry ||
+    binding.profile !== "github-repository" ||
+    binding.backendId !== registry.backendId ||
+    binding.grant.providerInstanceId !== registry.providerInstanceId ||
+    source.namespaceId !== namespaceId ||
+    source.scope.appId !== registry.appId ||
+    source.scope.installationId !== registry.githubInstallationId
+  ) {
+    return undefined;
+  }
+  const registered = registry.repositories.find(
+    (entry) => entry.repositoryRef === binding.repositoryRef,
+  );
+  if (!registered || binding.grant.repositoryId !== githubRepositoryGrantRepositoryId(registered)) {
+    return undefined;
+  }
+  const matching = source.scope.repositories.filter((verified) =>
+    matchesConfiguredGitHubRepository(registered, verified),
+  );
+  return matching.length === 1 ? matching[0]!.repository.toLowerCase() : undefined;
+}
+
+/** Match only against a full repository name already verified by the selected GitHub Source. */
+export function matchesConfiguredGitHubRepository(
+  configured: Pick<GitHubRepositoryRegistration, "repository" | "repositoryId">,
+  verified: Readonly<{ repository: string; repositoryId?: string }>,
+): boolean {
+  if (
+    !repositoryPattern.test(verified.repository) ||
+    verified.repository.includes("..") ||
+    (configured.repositoryId !== undefined && configured.repositoryId !== verified.repositoryId)
+  ) {
+    return false;
+  }
+  const fullName = verified.repository.toLowerCase();
+  return configured.repository.includes("/")
+    ? configured.repository === fullName
+    : configured.repository === fullName.slice(fullName.indexOf("/") + 1);
 }
 
 function repositoryTransportPermissions(
@@ -335,12 +514,434 @@ function repositoryTransportPermissions(
   return permissionsForProfile(profile);
 }
 
+function resolveRepositoryNamespacePolicy(
+  repository: GitHubRepositoryRegistration | undefined,
+  namespaceId: string,
+) {
+  const policy = repository?.namespaces.find((entry) => entry.namespaceId === namespaceId);
+  return repository && policy ? { repository, policy } : undefined;
+}
+
+/** Check native Git network access against an exact registered repository's Namespace grant. */
+export function allowsGitHubRepositoryNetworkGrant(
+  registry: GitHubRepositoryRegistry,
+  input: { readonly namespaceId: string; readonly grant: RepositoryNetworkGrant },
+): boolean {
+  const { namespaceId, grant } = input;
+  const resolved = resolveRepositoryNamespacePolicy(
+    registry.repositories.find((entry) => entry.repository === grant.repository),
+    namespaceId,
+  );
+  if (resolved === undefined) {
+    return false;
+  }
+  const { policy } = resolved;
+  if (grant.apiLimits !== undefined && policy.nativeGit !== "v1") {
+    return false;
+  }
+  return policy.profiles.some((profile) => {
+    const contents = repositoryTransportPermissions(policy, profile)?.contents;
+    // The network policy cannot preserve an existing push-ref restriction.
+    return (
+      (grant.access === "read" && (contents === "read" || contents === "write")) ||
+      (grant.access === "write" && contents === "write" && policy.pushRefAllowlist === undefined)
+    );
+  });
+}
+
 /** Changing how the sender may use an installation credential changes the grant and its approval. */
 const installationGrantPolicy = Object.freeze({
   repositorySelection: "installation",
   apiPermissions: "inherited-from-github-app-installation",
   deliveryPolicy: "github-installation-git-basic-api-bearer-online-authorization-v1",
 } as const);
+
+// The standalone credential service cannot load workspace code at runtime.
+function parseApiLimits(input: unknown): RepositoryApiLimits {
+  const limits = object(input, ["default", "issues", "pull_requests"]);
+  if (
+    !Object.keys(limits).length ||
+    (Object.hasOwn(limits, "default") && limits.default !== "none")
+  ) {
+    return invalid();
+  }
+  function level(value: unknown): RepositoryApiLevel {
+    return value === "none" || value === "read" || value === "write" ? value : invalid();
+  }
+  // Fix key order so the same limits always produce the same grant ID.
+  return Object.freeze({
+    ...(Object.hasOwn(limits, "default") && { default: "none" as const }),
+    ...(Object.hasOwn(limits, "issues") && { issues: level(limits.issues) }),
+    ...(Object.hasOwn(limits, "pull_requests") && { pull_requests: level(limits.pull_requests) }),
+  });
+}
+
+function scopedRestPermissions(policy: GitHubRepositoryRegistration["namespaces"][number]) {
+  const { permissions, apiLimits } = policy;
+  if (policy.nativeGit !== "v1" || (!permissions?.issues && !permissions?.pull_requests)) {
+    return undefined;
+  }
+  const access = (resource: "issues" | "pull_requests"): RepositoryApiLevel => {
+    const permission = permissions[resource];
+    return limitRepositoryApi(
+      apiLimits,
+      resource,
+      permission === "read" || permission === "write",
+      permission === "write",
+    );
+  };
+  const issues = access("issues");
+  const pulls = access("pull_requests");
+  return {
+    readIssues: issues !== "none",
+    ...(issues === "write" && { createIssues: true as const }),
+    ...(pulls !== "none" && { readPullRequests: true as const }),
+    ...(pulls === "write" && { createPullRequests: true as const }),
+  };
+}
+
+export function githubCredentialRule(request: DeploymentRequestMatch): CredentialInjectionRule {
+  return { ...request, presentation: { header: "authorization" } };
+}
+
+export const GITHUB_CLI = "/usr/local/bin/gh";
+export type GitHubActionsBinary = typeof GITHUB_CLI | typeof ANY_EXECUTABLE;
+
+export function githubGitOperations(repository: string, access: RepositoryNetworkGrant["access"]) {
+  const root = `/${repository}.git`;
+  const operations: { method: "GET" | "POST"; path: string }[] = [
+    { method: "GET", path: `${root}/info/refs` },
+    { method: "POST", path: `${root}/git-upload-pack` },
+  ];
+  if (access === "write") {
+    operations.push({ method: "POST", path: `${root}/git-receive-pack` });
+  }
+  return operations;
+}
+
+export function githubRepositoryGitRequests(
+  grants: readonly RepositoryNetworkGrant[],
+): readonly DeploymentRequestMatch[] {
+  return grants.flatMap(({ repository, access }) =>
+    githubGitOperations(repository, access).map((operation) => ({
+      binary: ANY_EXECUTABLE,
+      host: "github.com",
+      ports: [{ from: 443, to: 443 }],
+      requestPolicy: { type: "http", ...operation },
+    })),
+  );
+}
+
+/** The public network rule and optional GitHub App binding share this exact GET. */
+// GitHub App Metadata: read. Only repository-scoped endpoints belong here.
+// Named segments are internal selectors, interpreted only on repository bindings.
+const metadataSuffixes = new Set([
+  "",
+  "/collaborators",
+  "/collaborators/:username",
+  "/collaborators/:username/permission",
+  "/comments",
+  "/comments/:comment_id",
+  "/comments/:comment_id/reactions",
+  "/commits/:commit_sha/comments",
+  "/contributors",
+  "/events",
+  "/forks",
+  "/hash-algorithm",
+  "/issue-types",
+  "/languages",
+  "/license",
+  "/private-vulnerability-reporting",
+  "/properties/values",
+  "/rules/branches/:branch",
+  "/stargazers/count",
+  "/stargazers/history",
+  "/stats/code_frequency",
+  "/stats/commit_activity",
+  "/stats/contributors",
+  "/stats/participation",
+  "/stats/punch_card",
+  "/tags",
+  "/topics",
+]);
+
+export function githubRepositoryMetadataRequests(repositories: readonly string[]) {
+  // Keep the pre-existing public GETs first when combining network and credential rules.
+  return [...metadataSuffixes].flatMap((suffix) =>
+    repositories.map((repository) => githubRepositoryMetadataRequest(repository, suffix)),
+  );
+}
+
+export function githubRepositoryMetadataRequest(repository: string, suffix = "") {
+  return {
+    binary: ANY_EXECUTABLE,
+    host: "api.github.com",
+    ports: [{ from: 443, to: 443 }],
+    requestPolicy: { type: "http", method: "GET", path: `/repos/${repository}${suffix}` },
+  } satisfies DeploymentRequestMatch;
+}
+
+export function githubPullRequestCreationRequest(repository: string) {
+  return {
+    binary: ANY_EXECUTABLE,
+    host: "api.github.com",
+    ports: [{ from: 443, to: 443 }],
+    requestPolicy: { type: "http", method: "POST", path: `/repos/${repository}/pulls` },
+  } satisfies DeploymentRequestMatch;
+}
+
+const canonicalRepositoryPattern = /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9][a-z0-9._-]{0,99}$/;
+
+function canonicalRepositorySlug(repository: string) {
+  const normalized = repository.toLowerCase();
+  if (!canonicalRepositoryPattern.test(normalized) || normalized.endsWith(".git")) {
+    throw new Error("A verified GitHub repository name is required.");
+  }
+  return normalized;
+}
+
+/** Read private issues and pull requests by verified slug, plus numeric-ID pagination links. */
+export function githubRepositoryReadRequests(
+  kind: "repos" | "repositories",
+  target: string,
+): readonly DeploymentRequestMatch[] {
+  const identifier = kind === "repos" ? canonicalRepositorySlug(target) : numericId(target);
+  return (["issues", "pulls"] as const).map(
+    (resource) =>
+      ({
+        binary: ANY_EXECUTABLE,
+        host: "api.github.com",
+        ports: [{ from: 443, to: 443 }],
+        requestPolicy: {
+          type: "http",
+          method: "GET",
+          path: `/${kind}/${identifier}/${resource}/**`,
+        },
+      }) satisfies DeploymentRequestMatch,
+  );
+}
+
+/** Read the run/job/artifact families needed to discover and download Actions output. */
+export function githubActionsReadRequests(
+  repository: string,
+  binary: GitHubActionsBinary,
+): readonly DeploymentRequestMatch[] {
+  const slug = canonicalRepositorySlug(repository);
+  return ["runs", "jobs", "artifacts"].map((resource) => ({
+    binary,
+    host: "api.github.com",
+    ports: [{ from: 443, to: 443 }],
+    requestPolicy: {
+      type: "http",
+      method: "GET",
+      path: `/repos/${slug}/actions/${resource}/**`,
+    },
+  }));
+}
+
+export function isGitHubActionsReadRequest(request: DeploymentRequestMatch): boolean {
+  const match =
+    request.requestPolicy?.type === "http"
+      ? /^\/repos\/([^/]+\/[^/]+)\/actions\/(runs|jobs|artifacts)\/\*\*$/u.exec(
+          request.requestPolicy.path,
+        )
+      : null;
+  const repository = match?.[1];
+  return (
+    repository !== undefined &&
+    canonicalRepositoryPattern.test(repository) &&
+    !repository.endsWith(".git") &&
+    (request.binary === GITHUB_CLI || request.binary === ANY_EXECUTABLE) &&
+    githubActionsReadRequests(repository, request.binary).some((expected) =>
+      isDeepStrictEqual(request, expected),
+    )
+  );
+}
+
+export type GitHubCheckStatusReadScope = {
+  readonly checks: boolean;
+  readonly statuses: boolean;
+};
+
+/** Read commit checks and statuses families permitted by the App installation, by verified
+ * slug or by the numeric ID GitHub uses in pagination links. */
+export function githubCheckStatusReadRequests(
+  kind: "repos" | "repositories",
+  target: string,
+  scope: GitHubCheckStatusReadScope,
+): readonly DeploymentRequestMatch[] {
+  if (!scope.checks && !scope.statuses) {
+    return [];
+  }
+  const identifier = kind === "repos" ? canonicalRepositorySlug(target) : numericId(target);
+  const resources = scope.checks
+    ? (["commits", "check-runs", "check-suites"] as const)
+    : (["commits"] as const);
+  return resources.map((resource) => ({
+    binary: ANY_EXECUTABLE,
+    host: "api.github.com",
+    ports: [{ from: 443, to: 443 }],
+    requestPolicy: {
+      type: "http",
+      method: "GET",
+      path: `/${kind}/${identifier}/${resource}/**`,
+    },
+  }));
+}
+
+export function isGitHubCheckStatusReadRequest(request: DeploymentRequestMatch): boolean {
+  const match =
+    request.requestPolicy?.type === "http"
+      ? /^\/(repos|repositories)\/([^/]+(?:\/[^/]+)?)\/(commits|check-runs|check-suites)\/\*\*$/u.exec(
+          request.requestPolicy.path,
+        )
+      : null;
+  if (!match) {
+    return false;
+  }
+  const kind = match[1] as "repos" | "repositories";
+  const target = match[2]!;
+  if (
+    kind === "repos"
+      ? !canonicalRepositoryPattern.test(target) || target.endsWith(".git")
+      : parseGitHubNumericId(target) === undefined
+  ) {
+    return false;
+  }
+  return githubCheckStatusReadRequests(kind, target, {
+    checks: true,
+    statuses: true,
+  }).some((expected) => isDeepStrictEqual(request, expected));
+}
+
+export function githubMetadataSelector(path: string) {
+  const [, repository, suffix = ""] = /^\/repos\/([^/]+\/[^/]+)(\/.*)?$/u.exec(path) ?? [];
+  if (
+    !repository ||
+    !canonicalRepositoryPattern.test(repository) ||
+    repository.endsWith(".git") ||
+    !metadataSuffixes.has(suffix)
+  ) {
+    return undefined;
+  }
+  return { repository, suffix };
+}
+
+export function githubMetadataParameter(path: string) {
+  if (!githubMetadataSelector(path)) {
+    return undefined;
+  }
+  const match = /^(.*\/):[a-z_]+(\/.*)?$/u.exec(path);
+  return match ? { prefix: match[1]!, suffix: match[2] ?? "" } : undefined;
+}
+
+export function isGitHubRepositoryMetadataRequest(
+  request: DeploymentRequestMatch,
+  repository?: string,
+): boolean {
+  const selector = githubMetadataSelector(
+    request.requestPolicy?.type === "http" ? request.requestPolicy.path : "",
+  );
+  return (
+    !!selector &&
+    (repository === undefined || repository === selector.repository) &&
+    isDeepStrictEqual(
+      request,
+      githubRepositoryMetadataRequest(selector.repository, selector.suffix),
+    )
+  );
+}
+
+/** Credentialed GitHub API reads: metadata, issues and pull requests, checks and statuses, Actions. */
+export function isGitHubApiReadRequest(request: DeploymentRequestMatch): boolean {
+  return (
+    isGitHubRepositoryMetadataRequest(request) ||
+    isGitHubRepositoryReadRequest(request) ||
+    isGitHubCheckStatusReadRequest(request) ||
+    isGitHubActionsReadRequest(request)
+  );
+}
+
+export function isGitHubRepositoryReadRequest(request: DeploymentRequestMatch): boolean {
+  const match =
+    request.requestPolicy?.type === "http"
+      ? /^\/(repos|repositories)\/([^/]+(?:\/[^/]+)?)\/(issues|pulls)\/\*\*$/u.exec(
+          request.requestPolicy.path,
+        )
+      : null;
+  if (!match) {
+    return false;
+  }
+  const kind = match[1] as "repos" | "repositories";
+  const target = match[2]!;
+  if (
+    kind === "repos"
+      ? !canonicalRepositoryPattern.test(target) || target.endsWith(".git")
+      : parseGitHubNumericId(target) === undefined
+  ) {
+    return false;
+  }
+  return githubRepositoryReadRequests(kind, target).some((expected) =>
+    isDeepStrictEqual(request, expected),
+  );
+}
+
+export function githubIssueCreationRequest(repository: string) {
+  const normalized = canonicalRepositorySlug(repository);
+  return {
+    binary: ANY_EXECUTABLE,
+    host: "api.github.com",
+    ports: [{ from: 443, to: 443 }],
+    requestPolicy: { type: "http", method: "POST", path: `/repos/${normalized}/issues` },
+  } satisfies DeploymentRequestMatch;
+}
+
+export function isGitHubIssueCreationRequest(request: DeploymentRequestMatch): boolean {
+  const match =
+    request.requestPolicy?.type === "http"
+      ? /^\/repos\/([a-z0-9][a-z0-9-]{0,38}\/[a-z0-9][a-z0-9._-]{0,99})\/issues$/u.exec(
+          request.requestPolicy.path,
+        )
+      : null;
+  const repository = match?.[1];
+  return (
+    repository !== undefined &&
+    !repository.endsWith(".git") &&
+    isDeepStrictEqual(request, githubIssueCreationRequest(repository))
+  );
+}
+
+const GITHUB_WRITE_METHODS = ["POST", "PATCH", "PUT", "DELETE"] as const;
+
+/** Write: every REST write on one repository's issues or pull requests; GitHub decides the rest. */
+export function githubRepositoryWriteRequests(
+  repository: string,
+  family: "issues" | "pulls",
+): readonly DeploymentRequestMatch[] {
+  const slug = canonicalRepositorySlug(repository);
+  return GITHUB_WRITE_METHODS.map((method) => ({
+    binary: ANY_EXECUTABLE,
+    host: "api.github.com",
+    ports: [{ from: 443, to: 443 }],
+    requestPolicy: { type: "http", method, path: `/repos/${slug}/${family}/**` },
+  }));
+}
+
+export function isGitHubRepositoryWriteRequest(request: DeploymentRequestMatch): boolean {
+  const match =
+    request.requestPolicy?.type === "http"
+      ? /^\/repos\/([^/]+\/[^/]+)\/(issues|pulls)\/\*\*$/u.exec(request.requestPolicy.path)
+      : null;
+  const [, repository, family] = match ?? [];
+  return (
+    repository !== undefined &&
+    canonicalRepositoryPattern.test(repository) &&
+    !repository.endsWith(".git") &&
+    githubRepositoryWriteRequests(repository, family as "issues" | "pulls").some((expected) =>
+      isDeepStrictEqual(request, expected),
+    )
+  );
+}
 
 function registryGrantId(
   registry: GitHubRepositoryRegistry,
@@ -390,44 +991,72 @@ export function resolveGitHubRepositoryBinding(
       grant: Object.freeze({ providerInstanceId, repositoryId, grantId }),
     });
   }
-  const repository = registry.repositories.find((entry) => entry.repositoryRef === repositoryRef);
-  const policy = repository?.namespaces.find((entry) => entry.namespaceId === namespaceId);
+  const resolved = resolveRepositoryNamespacePolicy(
+    registry.repositories.find((entry) => entry.repositoryRef === repositoryRef),
+    namespaceId,
+  );
+  if (resolved === undefined) {
+    throw new Error("repository-binding-not-authorized");
+  }
+  const { repository, policy } = resolved;
   const selectedProfile = profile(
     request.profile === undefined
-      ? policy?.profiles.length === 1 && policy.profiles[0] === "github-repository"
+      ? policy.profiles.length === 1 && policy.profiles[0] === "github-repository"
         ? "github-repository"
         : "git-write"
       : request.profile,
   );
-  if (!repository || !policy || !policy.profiles.includes(selectedProfile)) {
+  if (!policy.profiles.includes(selectedProfile)) {
     throw new Error("repository-binding-not-authorized");
   }
   // Policy changes cannot preserve an earlier grant merely by retaining an operator label.
-  const grantId = registryGrantId(registry, {
+  const repositoryId = policy.credentialSource
+    ? `github-repository:${repository.repository}`
+    : githubRepositoryGrantRepositoryId(repository);
+  const identity = {
     repositoryRef,
-    repositoryId: repository.repositoryId,
+    repositoryId,
     repository: repository.repository,
     namespaceId,
-    allowedProfiles: policy.profiles,
-    ...(policy.pushRefAllowlist === undefined ? {} : { pushRefAllowlist: policy.pushRefAllowlist }),
-    profile: selectedProfile,
-    ...(policy.pullRequestBase === undefined ? {} : { pullRequestBase: policy.pullRequestBase }),
-    ...(policy.draftPullLimit === undefined ? {} : { draftPullLimit: policy.draftPullLimit }),
-    permissions: repositoryTransportPermissions(policy, selectedProfile),
-    capabilityPolicy:
-      policy.transport === "git-only"
-        ? gitOnlyCapabilityPolicy
-        : policy.transport === "git-and-draft-pr"
-          ? draftPullCapabilityPolicy
-          : githubCapabilityPolicy,
-  });
+  };
+  // For live policy, compare the immutable identity here. The Source and the
+  // revision's exact routes are checked against current limits on each delivery.
+  const grantId = registryGrantId(
+    registry,
+    registry.live
+      ? { ...identity, profile: selectedProfile }
+      : {
+          ...identity,
+          allowedProfiles: policy.profiles,
+          ...(policy.pushRefAllowlist === undefined
+            ? {}
+            : { pushRefAllowlist: policy.pushRefAllowlist }),
+          profile: selectedProfile,
+          ...(policy.pullRequestBase === undefined
+            ? {}
+            : { pullRequestBase: policy.pullRequestBase }),
+          ...(policy.draftPullLimit === undefined ? {} : { draftPullLimit: policy.draftPullLimit }),
+          permissions: repositoryTransportPermissions(policy, selectedProfile),
+          scopedRest: scopedRestPermissions(policy),
+          // Bind restrictions even if they currently permit no routes.
+          ...(policy.apiLimits && { apiLimits: policy.apiLimits }),
+          ...(policy.credentialSource && { credentialSource: policy.credentialSource }),
+          ...(policy.nativeGit === "v1" && { nativeGit: "v1" as const }),
+          capabilityPolicy:
+            policy.transport === "git-only"
+              ? gitOnlyCapabilityPolicy
+              : policy.transport === "git-and-draft-pr"
+                ? draftPullCapabilityPolicy
+                : githubCapabilityPolicy,
+        },
+  );
   return Object.freeze({
     repositoryRef,
     profile: selectedProfile,
     backendId: registry.backendId,
     grant: Object.freeze({
       providerInstanceId: registry.providerInstanceId,
-      repositoryId: repository.repositoryId,
+      repositoryId,
       grantId,
     }),
   });
@@ -485,8 +1114,7 @@ function standingApprovalScope(
   }
   if (installation) {
     return Object.freeze({
-      appId: registry.appId,
-      installationId: registry.githubInstallationId,
+      ...requireGitHubApp(registry),
       providerInstanceId: registry.providerInstanceId,
       ...installationGrantPolicy,
       profile: githubInstallationProfile,
@@ -495,12 +1123,11 @@ function standingApprovalScope(
       namespacePolicyAllowsStanding: true,
     });
   }
-  if (!repository || "accessMode" in policy) {
+  if (!repository || repository.repositoryId === undefined || "accessMode" in policy) {
     return;
   }
   return Object.freeze({
-    appId: registry.appId,
-    installationId: registry.githubInstallationId,
+    ...requireGitHubApp(registry),
     providerInstanceId: registry.providerInstanceId,
     repositorySelection: "repository",
     repositoryId: repository.repositoryId,
@@ -522,71 +1149,88 @@ function standingApprovalScope(
   });
 }
 
-/** Repo owns the policy ceiling; OCC still owns approval validity and withdrawal. */
-export function createGitHubRepositoryDeliveryResolver(
-  registry: GitHubRepositoryRegistry,
-): RepositoryGitDeliveryResolver {
-  return (revision) => {
-    const state = revision.repositoryCredentials;
-    const binding = state?.bindings[0];
-    if (
-      state?.standingApprovalId !== undefined &&
-      (state.bindings.length !== 1 ||
-        !binding ||
-        !resolveGitHubStandingApprovalScope(registry, {
-          namespaceId: revision.namespaceId,
-          binding,
-        }))
-    ) {
-      throw new Error("Standing repository policy is unavailable.");
-    }
-    if (state?.bindings.length && state.bindings.every((b) => b.profile === "github-repository")) {
-      const scope = resolveSelectedRepositoryScope(registry, revision.namespaceId, state.bindings);
-      return Object.freeze({
-        binding: state.bindings[0]!,
-        delivery: Object.freeze({
-          scope: "github-repository" as const,
-          installationId: registry.githubInstallationId,
-          repositories: scope.repositories,
-          permissions: scope.permissions,
-        }),
-      });
-    }
-    if (!state || state.bindings.length !== 1 || !binding) {
-      throw new Error("Repository Git delivery requires one admitted binding.");
-    }
-    const resolved = resolveCurrentGitHubRepositoryBinding(registry, revision.namespaceId, binding);
-    if (!resolved) {
-      throw new Error("Repository Git delivery requires the current exact registry grant.");
-    }
-    if (binding.profile === githubInstallationProfile) {
-      return Object.freeze({
-        binding: resolved,
-        delivery: Object.freeze({ installationId: registry.githubInstallationId }),
-      });
-    }
-    const repository = registry.repositories.find((r) => r.repositoryRef === binding.repositoryRef);
-    const policy = repository?.namespaces.find((p) => p.namespaceId === revision.namespaceId);
-    if (
-      binding.profile !== "git-write" ||
-      !repository ||
-      policy?.pushRefAllowlist?.length !== 1 ||
-      !["git-only", "git-and-draft-pr"].includes(policy.transport ?? "")
-    ) {
-      throw new Error("Repository Git delivery requires one explicit review ref and transport.");
-    }
-    return Object.freeze({
-      binding: resolved,
-      delivery: Object.freeze({ repository: repository.repository }),
-      repository: Object.freeze({
-        pushRef: policy.pushRefAllowlist[0]!,
-        draftPullRequest: policy.transport === "git-and-draft-pr",
-        ...(policy.pullRequestBase === undefined
-          ? {}
-          : { pullRequestBase: policy.pullRequestBase }),
-      }),
-    });
-  };
+function capRepositoryPermission(
+  approved: string | undefined,
+  allowWrite: boolean,
+): "read" | "write" | undefined {
+  if (approved === "write") {
+    return allowWrite ? "write" : "read";
+  }
+  return approved === "read" ? "read" : undefined;
+}
+
+/** Narrow per-revision native Git token permissions with coarse-grained v1 scoping. */
+function narrowNativeGitPermissions(
+  permissions: Readonly<Record<string, string>>,
+  grants: readonly RepositoryNetworkGrant[],
+  scopedRest: RepositoryGitRestAuthority | undefined,
+): Readonly<Record<string, string>> {
+  const contents = capRepositoryPermission(
+    permissions.contents,
+    grants.some(({ access }) => access === "write"),
+  );
+  const workflows = contents === "write" && permissions.workflows === "write" ? "write" : undefined;
+  const operations = repositoryGitRestOperations(grants, scopedRest);
+  // Bundle issues and pull requests behind the same REST gate; Git-only grants omit both.
+  const allowRest = operations.some(
+    (operation) => operation.issues !== "none" || operation.pull_requests !== "none",
+  );
+  const issues = allowRest
+    ? capRepositoryPermission(
+        permissions.issues,
+        operations.some((operation) => operation.issues === "write"),
+      )
+    : undefined;
+  const pullRequests = allowRest
+    ? capRepositoryPermission(
+        permissions.pull_requests,
+        operations.some((operation) => operation.pull_requests === "write"),
+      )
+    : undefined;
+  return canonicalPermissions({
+    metadata: "read",
+    ...(contents !== undefined && { contents }),
+    ...(workflows !== undefined && { workflows }),
+    ...(issues !== undefined && { issues }),
+    ...(pullRequests !== undefined && { pull_requests: pullRequests }),
+  });
+}
+
+/** Read-only App permissions a Source may carry for API-eligible repositories. */
+export type GitHubApiReadPermission = "actions" | "checks" | "statuses";
+
+/** Narrow TokenService Source permissions to capabilities reachable through staged OpenShell policy. */
+function narrowGitHubRepositorySourcePermissions(
+  selected: readonly NonNullable<ReturnType<typeof resolveRepositoryNamespacePolicy>>[],
+  permissions: Readonly<Record<string, string>>,
+  createIssues: boolean,
+  repositoryReads: boolean,
+  apiReads: readonly GitHubApiReadPermission[],
+): Readonly<Record<string, string>> {
+  const contents = permissions.contents;
+  const workflows = contents === "write" && permissions.workflows === "write" ? "write" : undefined;
+  const createPullRequests =
+    contents === "write" &&
+    permissions.pull_requests === "write" &&
+    selected.some(({ policy }) => scopedRestPermissions(policy)?.createPullRequests === true);
+  // Storage downloads and checks/statuses reads need read permission on an API-eligible repository.
+  // The Sandbox and repository operation policy still gate every request independently.
+  const hasApiRepo = selected.some(({ policy }) => policy.apiLimits?.default !== "none");
+  const readable = (key: GitHubApiReadPermission) =>
+    apiReads.includes(key) &&
+    (permissions[key] === "read" || permissions[key] === "write") &&
+    hasApiRepo;
+  return canonicalPermissions({
+    metadata: "read",
+    ...(readable("actions") && { actions: "read" }),
+    ...(readable("checks") && { checks: "read" }),
+    ...(readable("statuses") && { statuses: "read" }),
+    ...(contents !== undefined && { contents }),
+    ...(workflows !== undefined && { workflows }),
+    ...(repositoryReads && { issues: "read", pull_requests: "read" }),
+    ...(createPullRequests && { pull_requests: "write" }),
+    ...(createIssues && { issues: "write" }),
+  });
 }
 
 export function resolveSelectedRepositoryGrant(
@@ -594,17 +1238,58 @@ export function resolveSelectedRepositoryGrant(
   namespaceId: string,
   revisionId: string,
   bindings: readonly AdmittedRepositoryBinding[],
+  repositoryNetworkGrants?: readonly RepositoryNetworkGrant[],
 ): GitHubRepositoryGrant {
   const scope = resolveSelectedRepositoryScope(registry, namespaceId, bindings);
+  const repositories = requireRepositoryIds(scope.repositories);
+  if (scope.credentialSource !== undefined) {
+    throw new Error("repository-token-requires-native-credential-delivery");
+  }
+  const agentLimited = repositoryNetworkGrants?.some((grant) => grant.apiLimits !== undefined);
+  if (repositoryNetworkGrants !== undefined && scope.mixedNativeGit) {
+    throw new Error("selected-repository-native-git-differs");
+  }
+  const nativeGit = repositoryNetworkGrants !== undefined && scope.nativeGit === "v1";
+  if ((scope.requiresNetworkPolicy || agentLimited) && !nativeGit) {
+    throw new Error("API limits require a native repository network policy.");
+  }
+  if (nativeGit && !repositoryNetworkGrants.length) {
+    throw new Error("Native Git requires finite repository access with a nonempty network policy.");
+  }
+  const scopedRest =
+    nativeGit && scope.scopedRest.length > 0
+      ? restrictRepositoryPullRequestCreation(
+          scope.scopedRest,
+          repositories,
+          repositoryNetworkGrants,
+        )
+      : undefined;
+  const permissions = nativeGit
+    ? narrowNativeGitPermissions(scope.permissions, repositoryNetworkGrants, scopedRest)
+    : scope.permissions;
   return Object.freeze({
     id: bindings[0]!.grant.grantId,
     isolationId: revisionId,
-    appId: registry.appId,
-    installationId: registry.githubInstallationId,
+    ...requireGitHubApp(registry),
     profile: "github-repository",
-    repositories: scope.repositories,
-    permissions: scope.permissions,
+    repositories,
+    permissions,
   });
+}
+
+function requireRepositoryIds(
+  repositories: readonly Readonly<{ repositoryId?: string; repository: string }>[],
+): readonly Readonly<{ repositoryId: string; repository: string }>[] {
+  return Object.freeze(
+    repositories.map(({ repositoryId, repository }) => {
+      if (repositoryId === undefined) {
+        throw new Error(
+          "Repository credential delivery requires registered numeric repository IDs.",
+        );
+      }
+      return Object.freeze({ repositoryId, repository });
+    }),
+  );
 }
 
 /** Resolve every admitted member; neither registry inventory nor installation membership grants access. */
@@ -612,7 +1297,7 @@ export function resolveSelectedRepositoryScope(
   registry: GitHubRepositoryRegistry,
   namespaceId: string,
   bindings: readonly AdmittedRepositoryBinding[],
-): Pick<GitHubRepositoryGrant, "repositories" | "permissions"> {
+) {
   if (
     !bindings.length ||
     bindings.length > 16 ||
@@ -620,29 +1305,136 @@ export function resolveSelectedRepositoryScope(
   ) {
     throw new Error("invalid-selected-repository-set");
   }
-  let permissions: Readonly<Record<string, string>> | undefined;
-  const repositories = bindings
-    .map((binding) => {
-      if (
-        binding.profile !== "github-repository" ||
-        !resolveCurrentGitHubRepositoryBinding(registry, namespaceId, binding)
-      ) {
-        throw new Error("selected-repository-grant-changed");
-      }
-      const repo = registry.repositories.find((r) => r.repositoryRef === binding.repositoryRef)!;
-      const policy = repo.namespaces.find((p) => p.namespaceId === namespaceId)!;
-      if (
-        !policy.permissions ||
-        (permissions && !isDeepStrictEqual(permissions, policy.permissions))
-      ) {
-        throw new Error("selected-repository-permissions-differ");
-      }
-      permissions = policy.permissions;
-      return Object.freeze({ repositoryId: repo.repositoryId, repository: repo.repository });
-    })
-    .sort((a, b) => Number(a.repositoryId) - Number(b.repositoryId));
-  return Object.freeze({
-    repositories: Object.freeze(repositories),
-    permissions: permissions!,
+  const selected = bindings.map((binding) => {
+    if (
+      binding.profile !== "github-repository" ||
+      !resolveCurrentGitHubRepositoryBinding(registry, namespaceId, binding)
+    ) {
+      throw new Error("selected-repository-grant-changed");
+    }
+    const repo = registry.repositories.find((r) => r.repositoryRef === binding.repositoryRef)!;
+    const policy = repo.namespaces.find((p) => p.namespaceId === namespaceId)!;
+    return { repo, policy };
   });
+  const sources = new Set(selected.map(({ policy }) => policy.credentialSource));
+  if (sources.size !== 1) {
+    throw new Error("selected-repository-credentials-differ");
+  }
+  const [credentialSource] = sources;
+  const { permissions, repositories, createIssues } = repositoryCredentialScope(
+    registry,
+    selected.map(({ repo, policy }) => ({ repository: repo, policy })),
+  );
+  const scopedRest: RepositoryGitRestAuthority[number][] = selected.flatMap(({ repo, policy }) => {
+    const rest = scopedRestPermissions(policy);
+    return rest ? [Object.freeze({ repository: repo.repository, ...rest })] : [];
+  });
+  const nativeGitModes = new Set(selected.map(({ policy }) => policy.nativeGit));
+  return Object.freeze({
+    repositories,
+    permissions,
+    createIssues,
+    ...(credentialSource !== undefined && { credentialSource }),
+    requiresNetworkPolicy:
+      credentialSource !== undefined ||
+      selected.some(({ policy }) => policy.apiLimits !== undefined),
+    ...(nativeGitModes.size > 1 && { mixedNativeGit: true }),
+    ...(nativeGitModes.size === 1 && nativeGitModes.has("v1") && { nativeGit: "v1" as const }),
+    scopedRest: Object.freeze(scopedRest.sort((a, b) => a.repository.localeCompare(b.repository))),
+  });
+}
+
+/** Apply the same Namespace policy to the caller's refs and to the issuer's repository identities. */
+export function resolveGitHubRepositorySourceScope(
+  registry: GitHubRepositoryRegistry,
+  namespaceId: string,
+  selection: readonly string[] | GitHubAppRepositorySelection["repositories"],
+  deployment = false,
+  apiReads: readonly GitHubApiReadPermission[] = [],
+) {
+  if (!selection.length || selection.length > 16) {
+    throw new Error("invalid-selected-repository-set");
+  }
+  const selected = selection.map((requested) => {
+    const registered = registry.repositories.find((entry) => {
+      if (typeof requested === "string") {
+        return entry.repositoryRef === requested;
+      }
+      if (!requested.repository.includes("/")) {
+        return entry.repository === requested.repository && requested.repositoryId === undefined;
+      }
+      return matchesConfiguredGitHubRepository(entry, requested);
+    });
+    const resolved = resolveRepositoryNamespacePolicy(registered, namespaceId);
+    if (
+      !resolved?.policy.profiles.includes("github-repository") ||
+      resolved.policy.credentialSource !== undefined
+    ) {
+      throw new Error("repository-binding-not-authorized");
+    }
+    return resolved;
+  });
+  if (
+    new Set(selected.map(({ repository }) => repository.repositoryRef)).size !== selected.length
+  ) {
+    throw new Error("invalid-selected-repository-set");
+  }
+  const { repositories, permissions, createIssues } = repositoryCredentialScope(registry, selected);
+  return {
+    repositories,
+    permissions: narrowGitHubRepositorySourcePermissions(
+      selected,
+      permissions,
+      deployment && createIssues,
+      deployment && registry.repositoryReads === true,
+      apiReads,
+    ),
+  };
+}
+
+function repositoryCredentialScope(
+  registry: GitHubRepositoryRegistry,
+  selected: readonly NonNullable<ReturnType<typeof resolveRepositoryNamespacePolicy>>[],
+) {
+  let permissions = selected[0]?.policy.permissions;
+  if (!permissions) {
+    throw new Error("selected-repository-permissions-differ");
+  }
+  if (selected.some(({ policy }) => !isDeepStrictEqual(policy.permissions, permissions))) {
+    if (!registry.live) {
+      throw new Error("selected-repository-permissions-differ");
+    }
+    // An existing reader still fits when one Namespace limit changes. A live
+    // token can use only the operations common to all members. Different live
+    // maps cannot all include PR publication, which also requires Git Write.
+    const write = selected.every(({ policy }) => policy.permissions?.contents === "write");
+    const readable = (key: "checks" | "statuses") =>
+      selected.every(
+        ({ policy }) =>
+          policy.permissions?.[key] === "read" || policy.permissions?.[key] === "write",
+      );
+    permissions = Object.freeze({
+      metadata: "read",
+      contents: write ? "write" : "read",
+      ...(readable("checks") && { checks: "read" }),
+      ...(readable("statuses") && { statuses: "read" }),
+    });
+  }
+  const repositories = selected.map(({ repository: { repositoryId, repository } }) =>
+    Object.freeze({ ...(repositoryId === undefined ? {} : { repositoryId }), repository }),
+  );
+  repositories.sort(
+    repositories.every((entry) => entry.repositoryId !== undefined)
+      ? (a, b) => Number(a.repositoryId) - Number(b.repositoryId)
+      : (a, b) => a.repository.localeCompare(b.repository, "en"),
+  );
+  // An issue may name a parent on any repository covered by this token.
+  const createIssues =
+    registry.live === true &&
+    permissions.contents === "write" &&
+    selected.every(
+      ({ repository, policy }) =>
+        repository.repositoryId !== undefined && scopedRestPermissions(policy)?.createIssues,
+    );
+  return { repositories: Object.freeze(repositories), permissions, createIssues };
 }

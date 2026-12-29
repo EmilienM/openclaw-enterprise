@@ -16,22 +16,7 @@ def git(*args):
 
 
 try:
-    path = "deploy/runtime/openclaw-source.json"
-    if git("ls-tree", "--name-only", revision, "--", path).strip():
-        source = json.loads(git("show", f"{revision}:{path}"))
-    else:
-        # Releases before OCE #3776 keep these values in the runtime Dockerfile.
-        dockerfile = git("show", f"{revision}:deploy/runtime/Dockerfile")
-        source = {}
-        for key, pattern in {
-            "commit": r"^ARG OPENCLAW_COMMIT=([a-f0-9]{40})$",
-            "sourceArchiveSha256": r"([a-f0-9]{64})  /tmp/openclaw-source\.tar\.gz",
-            "buildTimestamp": r"^ENV OPENCLAW_BUILD_TIMESTAMP=(\S+)$",
-        }.items():
-            match = re.search(pattern, dockerfile, re.MULTILINE)
-            if not match:
-                raise ValueError(f"runtime Dockerfile has no {key}")
-            source[key] = match[1]
+    source = json.loads(git("show", f"{revision}:deploy/runtime/openclaw-source.json"))
     if not isinstance(source, dict) or set(source) != {
         "commit", "sourceArchiveSha256", "buildTimestamp"
     }:
@@ -50,6 +35,4 @@ except (ValueError, subprocess.CalledProcessError) as error:
 print(json.dumps({
     "oceCommit": revision,
     "openclawCommit": source["commit"],
-    "sourceArchiveSha256": source["sourceArchiveSha256"],
-    "openclawBuildTimestamp": source["buildTimestamp"],
 }, indent=2))

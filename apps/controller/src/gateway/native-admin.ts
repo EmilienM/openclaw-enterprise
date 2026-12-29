@@ -7,6 +7,7 @@ import type {
 import { ConfigurationHarnessError } from "@openclaw-enterprise/occ";
 import { unsupportedNativeGatewayAuthFields } from "./auth-fields.ts";
 import { deriveNativeAdminHost } from "./native-admin-host.ts";
+import { nativeAdminGitCoauthorMapping } from "./native-admin-git-coauthor.ts";
 
 export { deriveNativeAdminHost };
 
@@ -14,12 +15,28 @@ export interface NativeAdminAccessConfig {
   readonly enabled: boolean;
   readonly sessionMode?: "shared-cookie" | "host-only-exchange";
   readonly domain?: string;
+  readonly gitCoauthor?: boolean;
 }
 
 export interface NativeAdminTarget {
   readonly host: string;
   readonly origin: string;
   readonly url: string;
+}
+
+function equivalentGitCoauthorMapping(value: unknown): boolean {
+  const mapping = asRecord(value);
+  if (!mapping) {
+    return false;
+  }
+  const expected = Object.entries(nativeAdminGitCoauthorMapping);
+  return (
+    Object.keys(mapping).length === expected.length &&
+    expected.every(([key, header]) => {
+      const actual = mapping[key];
+      return typeof actual === "string" && actual.toLowerCase() === header;
+    })
+  );
 }
 
 const SAFE_DOMAIN =
@@ -84,7 +101,6 @@ export function nativeAdminConfigurationSupported(
   const auth = asRecord(gateway?.auth);
   const proxy = asRecord(auth?.trustedProxy);
   const ui = asRecord(gateway?.controlUi);
-  const approval = asRecord(proxy?.deviceAutoApprove);
   const scopes = asRecord(auth?.identityScopes)?.["occ-workspace-files"];
   return (
     auth?.mode === "trusted-proxy" &&
@@ -96,7 +112,6 @@ export function nativeAdminConfigurationSupported(
     proxy.allowUsers.includes("occ-workspace-files") &&
     Array.isArray(scopes) &&
     scopes.includes("operator.admin") &&
-    approval?.enabled === true &&
     ui?.enabled === true &&
     Array.isArray(ui.allowedOrigins) &&
     ui.allowedOrigins.includes(origin) &&
@@ -135,6 +150,7 @@ export function prepareNativeAdminConfiguration(
     installationId: string;
     publicOrigin: string;
     domain: string;
+    gitCoauthor: boolean;
   },
 ): Readonly<OpenClawConfigurationDocument> {
   const record = (value: unknown, path: string): Record<string, unknown> => {
@@ -151,15 +167,17 @@ export function prepareNativeAdminConfiguration(
   const ui = record(gateway.controlUi, "gateway.controlUi");
   const auth = record(gateway.auth, "gateway.auth");
   const proxy = record(auth.trustedProxy, "gateway.auth.trustedProxy");
-  const approval = record(proxy.deviceAutoApprove, "gateway.auth.trustedProxy.deviceAutoApprove");
   const identities = record(auth.identityScopes, "gateway.auth.identityScopes");
-  if (
+  const conflict =
     (auth.mode !== undefined && auth.mode !== "trusted-proxy") ||
     unsupportedNativeGatewayAuthFields(auth).length > 0 ||
     (proxy.userHeader !== undefined && proxy.userHeader !== "x-occ-identity") ||
+    (input.gitCoauthor &&
+      proxy.gitCoauthor !== undefined &&
+      !equivalentGitCoauthorMapping(proxy.gitCoauthor)) ||
     ui.dangerouslyDisableDeviceAuth === true ||
-    ui.dangerouslyAllowHostHeaderOriginFallback === true
-  ) {
+    ui.dangerouslyAllowHostHeaderOriginFallback === true;
+  if (conflict) {
     throw new ConfigurationHarnessError(
       "Native admin UI conflicts with the gateway authentication policy. Review gateway.auth and gateway.controlUi in Configuration JSON.",
     );
@@ -201,6 +219,7 @@ export function prepareNativeAdminConfiguration(
         trustedProxy: {
           ...proxy,
           userHeader: "x-occ-identity",
+          ...(input.gitCoauthor ? { gitCoauthor: nativeAdminGitCoauthorMapping } : {}),
           requiredHeaders: append(
             proxy.requiredHeaders,
             "x-openclaw-scopes",
@@ -211,15 +230,6 @@ export function prepareNativeAdminConfiguration(
             "occ-workspace-files",
             "gateway.auth.trustedProxy.allowUsers",
           ),
-          deviceAutoApprove: {
-            ...approval,
-            enabled: true,
-            scopes: append(
-              approval.scopes,
-              "operator.admin",
-              "gateway.auth.trustedProxy.deviceAutoApprove.scopes",
-            ),
-          },
         },
         identityScopes: {
           ...identities,

@@ -1,9 +1,6 @@
 import { RuntimeLogLimiter } from "./runtime-logs.ts";
-import type {
-  SandboxNetworkGrant,
-  SandboxPolicy,
-  SandboxFacet,
-} from "@openclaw-enterprise/contracts";
+import type { SandboxPolicy, SandboxFacet } from "@openclaw-enterprise/contracts";
+import { clientRepositoryAssignment } from "./agents.ts";
 import type { ResourceHandlers } from "./types.ts";
 
 const recommendationLimiter = new RuntimeLogLimiter();
@@ -46,6 +43,7 @@ export const sandboxPolicyHandlers = {
     reply.send({ data: { configurations }, meta: { requestId: request.id } });
   },
   async validateAgentSandboxPolicy({
+    resolveHarness,
     controller,
     context,
     namespaceId,
@@ -61,6 +59,7 @@ export const sandboxPolicyHandlers = {
       params.facet as SandboxFacet,
       body!.expectedVersion as number,
       body!.additions,
+      resolveHarness,
     );
     reply.send({ data: result, meta: { requestId: request.id } });
   },
@@ -116,9 +115,13 @@ export const sandboxPolicyHandlers = {
       );
       return updated;
     });
-    reply.send({ data: agent, meta: { requestId: request.id } });
+    reply.send({
+      data: { ...agent, ...clientRepositoryAssignment(agent.repositoryAccess) },
+      meta: { requestId: request.id },
+    });
   },
   async updateAgentSandboxPolicy({
+    resolveHarness,
     controller,
     context,
     namespaceId,
@@ -128,30 +131,38 @@ export const sandboxPolicyHandlers = {
     request,
     mutationEvent,
   }) {
-    const policy = await controller.transact(async (unit) => {
-      const updated = await controller.updateAgentSandboxPolicy(
-        context.actorId,
-        namespaceId,
-        params.agentId!,
-        params.facet as SandboxFacet,
-        body!.expectedVersion as number,
-        body!.additions as readonly SandboxNetworkGrant[],
-      );
-      await unit.audit.append(
-        mutationEvent(
-          { kind: "sandbox_policy", id: updated.id, namespaceId },
-          {
-            policyVersion: updated.version,
-            agentId: updated.agentId,
-            additions: updated.additions,
-          },
-        ),
-      );
-      return updated;
+    const policy = await controller.transact(
+      async (unit) => {
+        const updated = await controller.updateAgentSandboxPolicy(
+          context.actorId,
+          namespaceId,
+          params.agentId!,
+          params.facet as SandboxFacet,
+          body!.expectedVersion as number,
+          body!.additions,
+          resolveHarness,
+        );
+        await unit.audit.append(
+          mutationEvent(
+            { kind: "sandbox_policy", id: updated.id, namespaceId },
+            {
+              policyVersion: updated.version,
+              agentId: updated.agentId,
+              additions: updated.additions,
+            },
+          ),
+        );
+        return updated;
+      },
+      { readCommitted: true },
+    );
+    reply.send({
+      data: policyBody(policy),
+      meta: { requestId: request.id },
     });
-    reply.send({ data: policyBody(policy), meta: { requestId: request.id } });
   },
   async applyAgentSandboxPolicy({
+    resolveHarness,
     controller,
     context,
     namespaceId,
@@ -161,31 +172,35 @@ export const sandboxPolicyHandlers = {
     request,
     mutationEvent,
   }) {
-    const policy = await controller.transact(async (unit) => {
-      const updated = await controller.applyAgentSandboxPolicy(
-        context.actorId,
-        namespaceId,
-        params.agentId!,
-        params.facet as SandboxFacet,
-        body!.expectedVersion as number,
-        body!.revisionId as string,
-        body!.additions as readonly SandboxNetworkGrant[] | undefined,
-      );
-      await unit.audit.append(
-        mutationEvent(
-          { kind: "sandbox_policy", id: updated.id, namespaceId },
-          {
-            policyVersion: updated.version,
-            ...(body!.additions === undefined
-              ? {}
-              : { agentId: updated.agentId, additions: updated.additions }),
-            revisionId: updated.application!.revisionId,
-            applicationId: updated.application!.id,
-          },
-        ),
-      );
-      return updated;
-    });
+    const policy = await controller.transact(
+      async (unit) => {
+        const updated = await controller.applyAgentSandboxPolicy(
+          context.actorId,
+          namespaceId,
+          params.agentId!,
+          params.facet as SandboxFacet,
+          body!.expectedVersion as number,
+          body!.revisionId as string,
+          body!.additions,
+          resolveHarness,
+        );
+        await unit.audit.append(
+          mutationEvent(
+            { kind: "sandbox_policy", id: updated.id, namespaceId },
+            {
+              policyVersion: updated.version,
+              ...(body!.additions === undefined
+                ? {}
+                : { agentId: updated.agentId, additions: updated.additions }),
+              revisionId: updated.application!.revisionId,
+              applicationId: updated.application!.id,
+            },
+          ),
+        );
+        return updated;
+      },
+      { readCommitted: true },
+    );
     reply.status(202).send({ data: policyBody(policy), meta: { requestId: request.id } });
   },
   async getAgentSandboxRecommendations({

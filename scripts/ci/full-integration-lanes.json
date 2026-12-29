@@ -8,7 +8,7 @@
   {
     "lane": "checks-baseline-2",
     "title": "Checks and Conformance 2",
-    "profile": "baseline",
+    "profile": "baseline-upgrade",
     "timeout": 25
   },
   {
@@ -86,7 +86,7 @@
   {
     "lane": "logging-collector",
     "title": "Logging Collector",
-    "profile": "images",
+    "profile": "baseline",
     "timeout": 30
   },
   {

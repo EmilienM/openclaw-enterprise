@@ -1,0 +1,12 @@
+diff --git a/deploy/runtime/Dockerfile b/deploy/runtime/Dockerfile
+index f0345f3..537240b 100644
+--- a/deploy/runtime/Dockerfile
++++ b/deploy/runtime/Dockerfile
+@@ -456,6 +456,7 @@ COPY scripts/lib/openclaw-source.ts /tmp/lib/openclaw-source.ts
+ COPY --from=openclaw-source /tmp/openclaw-source.json /tmp/openclaw-source.json
+ RUN --mount=type=bind,from=openclaw-source,source=/source/scripts,target=/verification/scripts \
+     --mount=type=bind,from=openclaw-build,source=/source/node_modules,target=/verification/node_modules \
++    --mount=type=bind,from=openclaw-bridge-tests,target=/verification/bridge-tests \
+     node scripts/docker/copy-bootstrap-scripts.mjs /tmp/openclaw-runtime-bootstrap \
+     && rm -rf scripts \
+     && mv /tmp/openclaw-runtime-bootstrap/scripts scripts \

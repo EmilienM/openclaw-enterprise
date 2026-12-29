@@ -1,0 +1,42 @@
+# Base stages for the controller image. The build base provides what
+# docs/guides/deploy/image-bases.md requires (corepack, Git, tar and gzip).
+FROM ${HI_BUILDER} AS hummingbird-build-base
+USER 0
+ENV COREPACK_HOME=/opt/corepack
+ENV PATH=/opt/oce-tools/node_modules/.bin:${PATH}
+ARG COREPACK_VERSION=0.37.0
+# Konflux mounts Hermeto's repository configuration for signed RPMs in /etc/yum.repos.d.
+RUN dnf install -y --setopt=install_weak_deps=False --setopt=tsflags=nodocs git-core tar gzip \
+    && dnf clean all
+# Support both the original checkout locally and Hermeto-injected npm URLs
+# on Konflux by priming the cache with the same integrity-checked archives.
+COPY prefetch-input/oce-controller/npm/package*.json /opt/oce-tools/
+ARG PNPM_OCE_VERSION
+ARG PNPM_OCE_SHA512
+RUN /bin/bash -euo pipefail <<'EOF'
+cd /opt/oce-tools
+tools=/prefetch/output/deps/npm
+pnpm_tar="$tools/pnpm-${PNPM_OCE_VERSION}.tgz"
+echo "${PNPM_OCE_SHA512}  $pnpm_tar" | sha512sum --check --strict
+export npm_config_cache=/tmp/oce-npm-cache
+npm cache add --offline --ignore-scripts "$tools/corepack-${COREPACK_VERSION}.tgz" "$pnpm_tar"
+npm ci --offline --ignore-scripts --no-audit --no-fund
+rm -rf "$npm_config_cache"
+# Both packages expose pnpm and pnpx. Never let corepack fetch another CLI.
+ln -sf ../pnpm/bin/pnpm.mjs node_modules/.bin/pnpm
+ln -sf ../pnpm/bin/pnpx.mjs node_modules/.bin/pnpx
+test "$(corepack --version)" = "$COREPACK_VERSION"
+test "$(pnpm --version)" = "$PNPM_OCE_VERSION"
+EOF
+# The builder image ships no node user; recipe targets that build on the base
+# and switch to it (the controller development target) need it to exist.
+RUN echo 'node:x:1000:1000:node:/home/node:/bin/bash' >> /etc/passwd \
+    && echo 'node:x:1000:' >> /etc/group \
+    && install -d -o node -g node -m 755 /home/node
+
+FROM ${HI_RUNTIME} AS hummingbird-runtime-base
+USER 0
+ENV HOME=/home/node
+RUN echo 'node:x:1000:1000:node:/home/node:/bin/bash' >> /etc/passwd \
+    && echo 'node:x:1000:' >> /etc/group \
+    && install -d -o node -g node -m 755 /home/node

@@ -1,0 +1,32 @@
+diff --git a/deploy/runtime/Dockerfile b/deploy/runtime/Dockerfile
+index 4c81ba8..83f1ae2 100644
+--- a/deploy/runtime/Dockerfile
++++ b/deploy/runtime/Dockerfile
+@@ -285,8 +285,26 @@ FROM openclaw-patched-source AS openclaw-bridge-tests
+ # OpenClaw refuses temp roots under a group/world-writable ancestor without the
+ # sticky bit, and /tmp loses that bit on CI build storage, so the test steps
+ # restore the usual 1777 mode first.
++# The gateway test helpers allow each RPC the 10 second default of onceMessage;
++# slow CI runners take longer to answer agents.list while the gateway warms up,
++# so allow 30 seconds in this test-only stage, which the image never copies
++# from. The worker provider identity transport fixture files can also appear
++# shortly after the state flips on slow runners; the seds below give those two
++# reads a bounded wait, so assertion failures stay terminal (a suite-wide
++# retry would also retry the redaction assertions).
+ RUN --network=none chmod 1777 /tmp && test -k /tmp && rm -rf .artifacts && mkdir .artifacts && \
+-    OPENCLAW_VITEST_RUNTIME=node OPENCLAW_VITEST_MAX_WORKERS=1 pnpm_config_verify_deps_before_run=false \
++    grep -q '^  timeout: number | AbortSignal = 10_000,$' test/helpers/gateway-websocket.ts \
++    && sed -i 's/^  timeout: number | AbortSignal = 10_000,$/  timeout: number | AbortSignal = 30_000,/' \
++        test/helpers/gateway-websocket.ts \
++    && grep -q '^describe("dedicated worker provider identity transport", () => {$' src/node-host/runtime.worker-supervisor.test.ts \
++    && sed -i 's#^describe("dedicated worker provider identity transport", () => {$#const readWhenPresent = (file: string): string => {\n  for (let attempt = 0; ; attempt++) {\n    try {\n      return fs.readFileSync(file, "utf8");\n    } catch (error) {\n      if (attempt >= 20 || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;\n      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);\n    }\n  }\n};\ndescribe("dedicated worker provider identity transport", () => {#' src/node-host/runtime.worker-supervisor.test.ts \
++    && grep -q 'fs.readFileSync(path.join(fixture.workspaceDir, "identity-turn.identity.json"), "utf8")' src/node-host/runtime.worker-supervisor.test.ts \
++    && sed -i 's#fs.readFileSync(path.join(fixture.workspaceDir, "identity-turn.identity.json"), "utf8")#readWhenPresent(path.join(fixture.workspaceDir, "identity-turn.identity.json"))#' src/node-host/runtime.worker-supervisor.test.ts \
++    && grep -q 'fs.readFileSync(path.join(fixture.workspaceDir, "identity-turn.env.json"), "utf8")' src/node-host/runtime.worker-supervisor.test.ts \
++    && sed -i 's#fs.readFileSync(path.join(fixture.workspaceDir, "identity-turn.env.json"), "utf8")#readWhenPresent(path.join(fixture.workspaceDir, "identity-turn.env.json"))#' src/node-host/runtime.worker-supervisor.test.ts \
++    && grep -q 'readWhenPresent(path.join(fixture.workspaceDir, "identity-turn.identity.json"))' src/node-host/runtime.worker-supervisor.test.ts \
++    && grep -q 'readWhenPresent(path.join(fixture.workspaceDir, "identity-turn.env.json"))' src/node-host/runtime.worker-supervisor.test.ts \
++    && OPENCLAW_VITEST_RUNTIME=node OPENCLAW_VITEST_MAX_WORKERS=1 pnpm_config_verify_deps_before_run=false \
+     node --import ./scripts/tsx.mjs scripts/test-projects.mts src/gateway/server.required-placement-scopes.test.ts \
+     packages/gateway-protocol/src/gateway-suspend.test.ts src/infra/gateway-suspend-coordinator.test.ts \
+     src/gateway/server-methods/suspend.integration.test.ts src/cli/gateway-cli/host-lifecycle.test.ts \

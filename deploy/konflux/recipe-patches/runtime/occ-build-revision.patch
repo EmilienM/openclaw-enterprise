@@ -1,0 +1,13 @@
+diff --git a/deploy/runtime/Dockerfile b/deploy/runtime/Dockerfile
+index f0345f3..ce27081 100644
+--- a/deploy/runtime/Dockerfile
++++ b/deploy/runtime/Dockerfile
+@@ -584,7 +584,7 @@ RUN cd /usr/local/lib/oce/skills \
+     && touch -d @0 github-repository-rest/SKILL.md github-repository-rest direct-credentials/SKILL.md direct-credentials
+ 
+ ARG OPENCLAW_COMMIT
+-ARG OCC_BUILD_REVISION=""
++ARG OCC_BUILD_REVISION
+ LABEL org.openclaw.image.revision=${OPENCLAW_COMMIT}
+ RUN node -e 'const fs = require("node:fs"); const provenance = JSON.parse(fs.readFileSync("/opt/oce/runtime/provenance.json", "utf8")); if (!/^[a-f0-9]{40}$/.test(process.argv[1]) || provenance.commit !== process.argv[1]) throw new Error("OpenClaw label must match packaged provenance");' "$OPENCLAW_COMMIT"
+ LABEL org.opencontainers.image.revision=${OCC_BUILD_REVISION}

@@ -9,7 +9,7 @@ import {
   AgentRevisionResponse,
   ErrorResponse,
 } from "../../packages/contracts/src/index.ts";
-import { assertApiError } from "../helpers/api-error.mjs";
+import { assertApiError } from "../helpers/api-error.ts";
 import {
   bindHarnessKey,
   bootstrapInstallation,
@@ -223,7 +223,12 @@ async function exerciseDraftAndRevisionAssociations({
       200,
       AgentResponse,
     );
-  const deploy = () => checked(request("POST", `${target}/deploy`), 202, AgentRevisionResponse);
+  const deploy = () =>
+    checked(
+      request("POST", `${target}/deploy`, { body: { development: true } }),
+      202,
+      AgentRevisionResponse,
+    );
 
   assert.equal((await patch({})).data.backendId, "openai");
   await fixture.markNamespaceReady(namespaceId);

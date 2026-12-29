@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
 
 import test from "node:test";
+import { createServer } from "node:http";
+import { gatewayRuntimeEntrypoint } from "../../apps/controller/src/drivers/compute/kubernetes/runtime-entrypoints.ts";
 
-import { WORKSPACE_NODE_BINDING_PATH, workspaceNodeBinding } from "../helpers/plugin-runtime.mjs";
+import { WORKSPACE_NODE_BINDING_PATH, workspaceNodeBinding } from "../helpers/plugin-runtime.ts";
 import {
   GATEWAY_LOCAL_CODEX_TOOLS,
   codexGatewayConfig,
+  extensionListing,
   launchGateway,
   readConfig,
   field,
   record,
   stringList,
   parseJson,
+  type GatewayOptions,
   type RuntimeSandbox,
   type RuntimeInterval,
   type RuntimeKill,
@@ -53,11 +57,238 @@ function workspacePoll(intervals: RuntimeInterval[]): RuntimeInterval {
 }
 
 export function registerWorkspacePollCases() {
+  test("Gateway extensions require the active staged plugins and the enrolled workspace node", async (t) => {
+    // Both native health endpoints are healthy. The wrapper must still refuse a
+    // missing or failed extension in the live registry, including after reload.
+    const server = createServer((_request, response) => response.end());
+    t.after(() => {
+      server.close();
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const ids = ["publish-file", "observe-start"];
+    const intervals: RuntimeInterval[] = [];
+    const kills: RuntimeKill[] = [];
+    const baseConfig = codexGatewayConfig().config;
+    const stale = { nodeId: "other-node", remoteRoot: "/other-root" };
+    const policy = { ask: "always", allowWritePaths: [], denyPaths: ["/workspace/private/**"] };
+    record(baseConfig.plugins.entries)["file-transfer"] = {
+      enabled: true,
+      config: {
+        policyVersion: 2,
+        nodes: { "enrolled-node": policy },
+        workspaces: { main: stale, other: stale },
+      },
+    };
+    let generation = 1;
+    let state = "active";
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let delayProbe = false;
+    const { files, calls, sandbox } = await launchGateway(undefined, [extensionListing(...ids)], {
+      baseConfig,
+      env: {
+        APP_SERVER_URL: "ws://harness.example.test:18790",
+        OPENCLAW_GATEWAY_PORT: String(address.port),
+        OPENCLAW_REMOTE_WORKSPACE_ROOT: "/workspace",
+      },
+      workspaceNodeBindingPath: true,
+      gatewayEntrypoint: gatewayRuntimeEntrypoint(true, undefined, ids),
+      intervals,
+      kills,
+      async gatewayCall() {
+        if (delayProbe) {
+          started.resolve();
+          await release.promise;
+        }
+        return {
+          generation,
+          plugins: [
+            ...pluginList("active", generation).plugins,
+            { id: "publish-file", origin: "config", runtime: { state } },
+            { id: "observe-start", origin: "config", runtime: { state: "active" } },
+          ],
+        };
+      },
+      setTimeout: () => ({ unref() {} }),
+    });
+    const ready = async (): Promise<unknown> => vm.runInContext("gatewayRuntimeReady()", sandbox);
+    const tick = () => workspacePoll(intervals).callback();
+    const transfer = () =>
+      record(field(readConfig(files), "plugins", "entries", "file-transfer", "config"));
+    assert.deepEqual(transfer().workspaces, { other: stale });
+    assert.deepEqual(readConfig(files, "/etc/openclaw/openclaw.json"), baseConfig);
+    assert.deepEqual(field(readConfig(files), "plugins", "allow"), ["codex", ...ids]);
+    assert.deepEqual(field(readConfig(files), "plugins", "load", "paths"), [
+      "/runtime-state/extensions/publish-file",
+      "/runtime-state/extensions/observe-start",
+    ]);
+    assert.equal(await ready(), true, "enrollment depends on an available Gateway");
+    state = "unloaded";
+    assert.equal(await ready(), false);
+    files.set(WORKSPACE_NODE_BINDING_PATH, workspaceNodeBinding("other-node", "previous-revision"));
+    await tick();
+    assert.deepEqual(transfer().workspaces, { other: stale });
+
+    // Enrollment must not replace existing file denials. The old registry
+    // cannot confirm this configuration even when both plugins were active.
+    state = "active";
+    files.set(WORKSPACE_NODE_BINDING_PATH, workspaceNodeBinding("enrolled-node"));
+    delayProbe = true;
+    const prior = calls.length;
+    const checking = ready();
+    assert.equal(
+      await Promise.race([started.promise, checking]),
+      undefined,
+      "read the live registry",
+    );
+    const applying = tick();
+    release.resolve();
+    await applying;
+    assert.equal(await checking, false, "the pre-reload registry cannot confirm a new node");
+    assert.equal(calls.slice(prior).filter((call) => call.method === "plugins.list").length, 1);
+    delayProbe = false;
+    assert.deepEqual(transfer().workspaces, {
+      main: { nodeId: "enrolled-node", remoteRoot: "/workspace" },
+      other: stale,
+    });
+    assert.deepEqual(field(transfer(), "nodes", "enrolled-node"), policy);
+    await tick();
+    assert.equal(workspaceNodeState(sandbox).nodeId, undefined);
+    generation++;
+    state = "service-failed";
+    await tick();
+    assert.equal(await ready(), false);
+    state = "active";
+    await tick();
+    assert.equal(workspaceNodeState(sandbox).nodeId, "enrolled-node");
+    assert.equal(await ready(), true);
+    state = "service-failed";
+    assert.equal(await ready(), false, "a later service failure invalidates startup success");
+
+    files.delete(WORKSPACE_NODE_BINDING_PATH);
+    await tick();
+    assert.equal(workspaceNodeState(sandbox).nodeId, undefined);
+    assert.deepEqual(kills, [{ signal: "SIGTERM" }]);
+  });
+
+  test("Gateway extensions preserve an empty allowlist and reject launch conflicts", async () => {
+    const id = "example-hook";
+    const options = {
+      gatewayEntrypoint: gatewayRuntimeEntrypoint(true, undefined, [id]),
+      env: {
+        APP_SERVER_URL: "ws://harness.example.test:18790",
+        OPENCLAW_WORKSPACE_NODE_ID: "authorized-node",
+      },
+    };
+    const ownedPaths = [
+      "/app/oce-plugins/oce-runtime-audit",
+      "/usr/local/lib/oce/platform-plugins/oce-managed-mcp-policy",
+    ];
+    const plugins = { allow: [], load: { paths: ownedPaths } };
+    const { files } = await launchGateway(undefined, [extensionListing(id)], {
+      ...options,
+      baseConfig: { plugins },
+    });
+    const config = readConfig(files);
+    assert.deepEqual(field(config, "plugins", "allow"), []);
+    assert.deepEqual(field(config, "plugins", "entries", id), { enabled: true });
+    assert.deepEqual(field(config, "plugins", "load", "paths"), [
+      ...ownedPaths,
+      "/runtime-state/extensions/example-hook",
+    ]);
+    assert.equal(
+      field(
+        config,
+        "plugins",
+        "entries",
+        "file-transfer",
+        "config",
+        "workspaces",
+        "main",
+        "nodeId",
+      ),
+      "authorized-node",
+    );
+    // An ordinary container restart keeps the staged paths but cannot reuse
+    // the previous node while its binding is unavailable.
+    const writable = "/home/node/.openclaw/openclaw.json";
+    const restarted = await launchGateway(undefined, [extensionListing(id)], {
+      gatewayEntrypoint: options.gatewayEntrypoint,
+      env: { APP_SERVER_URL: options.env.APP_SERVER_URL, OPENCLAW_CONFIG_PATH: writable },
+      workspaceNodeBindingPath: true,
+      files: [
+        [writable, JSON.stringify(config)],
+        ["/etc/openclaw-managed/openclaw.json", JSON.stringify({ plugins })],
+      ],
+    });
+    const pending = readConfig(restarted.files);
+    assert.deepEqual(field(pending, "plugins", "load"), field(config, "plugins", "load"));
+    assert.equal(
+      field(pending, "plugins", "entries", "file-transfer", "config", "workspaces", "main"),
+      undefined,
+    );
+    // The inspected native profile rejects existing rights before enrollment.
+    await assert.rejects(
+      launchGateway(undefined, [extensionListing(id)], {
+        baseConfig: config,
+        gatewayEntrypoint: gatewayRuntimeEntrypoint(
+          true,
+          { kind: "inspected-dedicated-openclaw", revisionId: "revision-1" },
+          [id],
+        ),
+        env: {
+          OPENCLAW_NATIVE_WORKER_PROFILE: "dedicated-native",
+          OPENCLAW_AGENT_REVISION_ID: "revision-1",
+        },
+      }),
+      /require the enrolled inspected node binding/,
+    );
+    for (const conflict of [
+      { deny: [" Example-Hook "] },
+      { entries: { [id]: { enabled: false } } },
+      { load: { paths: ["/opt/other-name"] } },
+      { load: { paths: ["/runtime-state/extensions/example-hook"] } },
+    ]) {
+      await assert.rejects(
+        launchGateway(undefined, [extensionListing(id)], {
+          ...options,
+          baseConfig: { plugins: conflict },
+        }),
+        /conflicts with a Platform extension/,
+      );
+    }
+    for (const alias of ["google-gemini-cli", "minimax-portal-auth"]) {
+      await assert.rejects(
+        launchGateway(undefined, [extensionListing(alias)], {
+          env: options.env,
+          gatewayEntrypoint: gatewayRuntimeEntrypoint(true, undefined, [alias]),
+          baseConfig: {},
+        }),
+        /conflicts with a Platform extension/,
+      );
+    }
+    const shadow = { id, origin: "config", rootDir: "/other", source: "/other/index.mjs" };
+    await assert.rejects(
+      launchGateway(
+        undefined,
+        [{ status: 0, stdout: JSON.stringify({ plugins: [shadow] }), stderr: "" }],
+        { ...options, baseConfig: {} },
+      ),
+      /could not resolve the staged Platform extension/,
+    );
+  });
   test("a running Gateway hot-applies its workspace node under plugins.* and acks only OpenClaw's reload", async () => {
     const intervals: RuntimeInterval[] = [];
     const kills: RuntimeKill[] = [];
     const lines: Record<string, unknown>[] = [];
     let openClaw = pluginList("disabled", 1);
+    const gatewayPort = "18789";
+    const gatewayPassword = "workspace-status-fixture";
+    const transports: Parameters<NonNullable<GatewayOptions["gatewayCall"]>>[2][] = [];
     // The Gateway starts before the node pairs: the optional binding file is absent.
     // Its provider owns a private directory outside the model/file-transfer workspace.
     const { config: baseConfig, codex } = codexGatewayConfig();
@@ -71,11 +302,18 @@ export function registerWorkspacePollCases() {
       env: {
         APP_SERVER_URL: "ws://harness.example.test:18790",
         OPENCLAW_REMOTE_WORKSPACE_ROOT: "/sandbox/enterprise",
+        OPENCLAW_GATEWAY_PORT: gatewayPort,
+        OPENCLAW_GATEWAY_PASSWORD: gatewayPassword,
+        OPENCLAW_GATEWAY_URL: "wss://unrelated.example.test",
       },
       workspaceNodeBindingPath: true,
       intervals,
       kills,
-      gatewayCall: (method) => (method === "plugins.list" ? openClaw : undefined),
+      gatewayCall: (method, _signal, transport) => {
+        assert.equal(method, "plugins.list");
+        transports.push(transport);
+        return openClaw;
+      },
       setTimeout: () => ({ unref() {} }),
       console: { error: (line) => lines.push(record(parseJson(line))) },
     });
@@ -145,6 +383,16 @@ export function registerWorkspacePollCases() {
 
     files.set(WORKSPACE_NODE_BINDING_PATH, workspaceNodeBinding("enrolled-node"));
     await tick();
+    const first = transports[0];
+    assert.ok(first);
+    assert.equal(first.rpcOptions.port, gatewayPort, "pin the probe to the Gateway process port");
+    assert.equal(first.rpcOptions.url, undefined);
+    assert.ok(first.rpcOptions.password === gatewayPassword, "use the provisioned password");
+    assert.equal(first.extra.clientName, "gateway-client");
+    assert.equal(first.extra.mode, "backend");
+    assert.equal(first.extra.deviceIdentity, null);
+    assert.equal(first.extra.sharedStateMode, "read-only");
+    assert.deepEqual(structuredClone(first.extra.scopes), ["operator.read"]);
     const applied = readConfig(files, configPath);
     const changedKeys = Object.keys({ ...atStart, ...applied }).filter(
       (key) => JSON.stringify(atStart[key]) !== JSON.stringify(applied[key]),
@@ -310,7 +558,7 @@ export function registerWorkspacePollCases() {
     });
   }
 
-  test("a Gateway that refuses its own CLI as unauthorized reports it at once; other refusals keep waiting", async () => {
+  test("a Gateway that refuses its local probe as unauthorized reports it at once; other refusals keep waiting", async () => {
     const intervals: RuntimeInterval[] = [];
     let now = 1_000_000;
     const clock = class extends Date {
@@ -411,11 +659,16 @@ export function registerWorkspacePollCases() {
     const intervals: RuntimeInterval[] = [];
     const kills: RuntimeKill[] = [];
     let openClaw = pluginList("unloaded", 1);
+    const transports: Parameters<NonNullable<GatewayOptions["gatewayCall"]>>[2][] = [];
     const { files, calls, sandbox } = await launchGateway(undefined, [], {
       workspaceNodeId: "enrolled-node",
       intervals,
       kills,
-      gatewayCall: () => openClaw,
+      // An existing Gateway can authenticate its paired client without a managed password.
+      gatewayCall: (_method, _signal, transport) => {
+        transports.push(transport);
+        return openClaw;
+      },
       setTimeout: () => ({ unref() {} }),
     });
     const effective = readConfig(files);
@@ -441,6 +694,14 @@ export function registerWorkspacePollCases() {
     openClaw = pluginList("active", 1);
     await tick();
     assert.equal(workspaceNodeState(sandbox).nodeId, "enrolled-node");
+    assert.equal(transports.length, 2);
+    for (const { rpcOptions, extra } of transports) {
+      assert.equal(rpcOptions.password, undefined);
+      assert.equal(rpcOptions.port, undefined);
+      assert.equal(extra.clientName, undefined);
+      assert.equal(extra.deviceIdentity, undefined);
+      assert.equal(extra.sharedStateMode, "read-only");
+    }
     assert.equal(files.get("/home/node/.openclaw/openclaw.json"), written);
     assert.deepEqual(kills, []);
   });

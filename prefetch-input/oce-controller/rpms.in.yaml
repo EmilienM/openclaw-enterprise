@@ -1,0 +1,16 @@
+# Match the pinned Hummingbird builder and include its source RPMs.
+contentOrigin:
+  repofiles:
+    - ./hummingbird.repo
+packages:
+  - git-core
+  - tar
+  - gzip
+arches:
+  - x86_64
+  - aarch64
+installWeakDeps: false
+context:
+  containerfile:
+    file: ../../deploy/docker/Dockerfile.konflux.oce-controller
+    stageName: hummingbird-build-base

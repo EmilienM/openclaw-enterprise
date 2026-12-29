@@ -1,7 +1,7 @@
 ---
 created: 2026-08-25
-updated: 2026-11-07
-last_updated_session: authoring-run/0e565cf9-f7ee-4e08-8c3f-e680ea2b0b94
+updated: 2026-12-21
+last_updated_session: authoring-run/94b24cce-bc44-4c32-ad5f-de0c88d39d49
 ---
 
 # Existing Kubernetes Namespace Placement Flow
@@ -19,8 +19,8 @@ in place when their tenant markers and OpenClaw manager label are exact.
 
 - Trigger: `POST /namespaces` with optional `existingNamespace`, subsequent
   worker provisioning or deletion, and Configuration CRUD.
-- `packages/occ/src/index.ts:OpenClawController.createNamespace`
-- `apps/controller/src/worker.ts:ControllerWorker.authorize`
+- `packages/occ/src/namespace-operations.ts:createNamespace`
+- `apps/controller/src/worker.ts:ControllerWorker.authorizeNamespace`
 - `apps/controller/src/drivers/compute/kubernetes/index.ts:KubernetesComputeDriver.ensureNamespace`
 - Assumptions: the operator exclusively dedicates an existing, `Active`
   namespace to its tenant and prepares its external-lifecycle annotation,
@@ -55,7 +55,7 @@ graph TD
 
 ### 1. Authorize and persist explicit external selection
 
-`packages/occ/src/index.ts:OpenClawController.createNamespace`
+`packages/occ/src/namespace-operations.ts:createNamespace`
 
 `internal/occcli/cli.go:namespaceCommand` checks whether the caller supplied
 `--existing-namespace` before creating its HTTP client. An explicitly supplied
@@ -114,6 +114,20 @@ spec differences still stop preparation; neither check repairs the policy.
 
 ### 3. Colocate Configuration and workload resources
 
+With the optional Helm tenant RoleBinding CronJob, Compute first creates the
+managed Kubernetes namespace with its Namespace ID and Gateway membership
+labels. Without the tenant Worker grant, Compute returns pending and the Worker
+defers setup. The administrator verifies both Helm admission guards and grants
+access to the [chart job](../../deploy/helm/openclaw-enterprise/templates/tenant-rolebindings.yaml).
+The [reconciler](../../deploy/helm/openclaw-enterprise/files/reconcile-tenant-bindings.mjs)
+checks for an admission denial, lists eligible namespaces across all pages, and
+compares the three RoleBindings with their desired values. It skips matching
+bindings and applies the Worker binding after both API bindings succeed. On a
+failed grant, it moves on to the next namespace and reports a Job failure so the
+next scheduled Job can retry. When Compute finishes setup, the Worker records
+`ready`. The manual binding path remains available.
+See [automatic tenant RoleBindings](../guides/deploy/production-agents.md#enable-automatic-tenant-rolebindings).
+
 `apps/controller/src/drivers/compute/kubernetes/index.ts:KubernetesComputeDriver.reconcileDnsPorts`
 
 When preparing an Agent in a ready Namespace, Compute extends the installed
@@ -164,13 +178,21 @@ Deleting a failed selection that was never bound to either tenant marker also
 leaves the external namespace untouched; partial or foreign markers fail
 closed. An already-missing namespace counts as deleted. After deleting an
 unclaimed failed tenant, an administrator can correct preparation and retry.
-Previously claimed namespaces cannot be readopted until an operator deliberately
-clears the old `openclaw.dev/namespace` label, `openclaw.dev/namespace-id`
-annotation and, in single-cluster Compute, `openclaw.dev/gateway-namespace`
-label. Deleting a failed selection whose namespace still carries another
-tenant's `openclaw.dev/namespace` label or `namespace-id` annotation fails
-permanently and leaves the Namespace `deleting`; clear those markers, then have
-the initiator repeat `DELETE`. Managed namespaces retain their existing
+
+Retained markers block readoption. If the `openclaw.dev/namespace` label
+or `openclaw.dev/namespace-id` annotation names another tenant, deletion of
+the failed selection fails permanently and its status stays `deleting`.
+
+Preserve the Kubernetes namespace. Before clearing any markers, follow the
+[reuse checks](../reference/namespaces.md#ownership-and-supported-operations).
+All tenant markers present must identify the same earlier OCC Namespace.
+If they disagree or you cannot confirm OCC finished deleting that Namespace,
+leave the markers in place. Otherwise, the operator can clear that Namespace's
+stale label and annotation and, in single-cluster Compute, its
+`openclaw.dev/gateway-namespace` label. Then
+[retry deletion](../reference/namespaces.md#failure-semantics-and-limitations)
+for the failed selection. Completing that retry establishes only that the
+failed selection was deleted. Managed namespaces retain their existing
 complete-deletion lifecycle.
 
 ## Debugging and Verification
@@ -215,6 +237,11 @@ complete-deletion lifecycle.
 
 ## Changelog
 
+- 2026-12-21 10:43: Trace admission activation, grant ordering, and retries. (authoring-run/94b24cce-bc44-4c32-ad5f-de0c88d39d49 - 6711dc24905b1567764740bb3f7fe067bba3c4b3)
+
+- 2026-11-23 15:30: Verify the marked tenant before retrying a failed selection. (authoring-run/cf4336a8-7bdc-4a0b-bdae-84b275c7b44a - 17c71bd601a523a0606797f89f741dbaa1dc00ce)
+
+- 2026-11-20 19:04: Refresh sources. (authoring-run/8a8bde8b-71de-4de5-80bf-e32f0e335c34 - 220f62d86ceb3dfc6f66dbee7c6f86cda50e5d05)
 - 2026-11-07 22:02: Trace the startup quota precision prerequisite before namespace placement. (authoring-run/0e565cf9-f7ee-4e08-8c3f-e680ea2b0b94 - 9b23338c49448b9fc56d637a53bd0d71ec3be76b)
 
 - 2026-11-06 17:40: Trace admitted empty NetworkPolicy rule lists in both operator-owned checks. (authoring-run/22fe6796-3f06-49bf-bb59-d9ac13bb66f7 - eb1ea7a5a6bf1bc706a41e00246cb795ed8dd703)

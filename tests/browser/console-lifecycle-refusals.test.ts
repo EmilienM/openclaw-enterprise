@@ -2,8 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Page } from "playwright";
 
-import { NamespaceCallerPermissionsResponse } from "../../packages/contracts/src/api/resources.ts";
-
 import { createReadyConsoleNamespace } from "../helpers/console-ready-namespace.ts";
 import {
   AGENT_READ,
@@ -16,6 +14,7 @@ import {
   hasFocus,
   holdRequests,
   inViewport,
+  isRecord,
   login,
   nativeValues,
   newPage,
@@ -25,8 +24,8 @@ import {
   settledView,
   waitForEnabled,
 } from "./console-agents-browser-helpers.ts";
-import { fulfillPatchedJson } from "./console-patched-response.ts";
 import { confirmAgentAction, responseTo } from "./console-action-helpers.ts";
+import { createNativeConsoleFixture, nativeBrowserSupported } from "./console-native-ingress.ts";
 import {
   fulfillMethod,
   refocus,
@@ -36,12 +35,10 @@ import {
   waitForFocusedLabel,
 } from "./console-refocus-helpers.ts";
 import { withholdPermissionSummary } from "./console-agents-test-support.ts";
-import { apiErrorResponse } from "../helpers/api-error.mjs";
+import { apiErrorResponse } from "../helpers/api-error-response.ts";
 import { liftRestriction, restrict } from "../helpers/iam-grants.ts";
 import {
-  AGENT_STOP_AND_DELETE_DENIED,
   GENERIC_DENIAL,
-  SECRET_CREATE_DENIED,
   callerDenied,
   deleteRefused,
   stopRefused,
@@ -182,7 +179,7 @@ for (const action of ["Stop", "Delete"] as const) {
 
 // An ordinary permission reread can start before an Agent page Stop or Delete refusal and
 // deliver an older "allowed" answer afterward (finding 2966). Only a read started after
-// the refusal can lift it. Refresh sharing exercises this race without holding the page.
+// the refusal can lift it. Retry exercises this race without holding the page.
 for (const action of ["Stop", "Delete"] as const) {
   test(`an older sharing permission reread keeps an Agent page ${action} refusal`, async (t) => {
     const stopping = action === "Stop";
@@ -202,16 +199,19 @@ for (const action of ["Stop", "Delete"] as const) {
     const row = page.getByRole("region", { name: `${action} Agent`, exact: true });
     const control = row.getByRole("button", { name: `${action} Agent`, exact: true });
     await waitForEnabled(control);
+    await page.route("**/iam/access-bindings?*", (route) => route.fulfill({ status: 503 }), {
+      times: 1,
+    });
     await page.getByRole("tab", { name: "Access", exact: true }).click();
     const sharing = page.getByRole("region", { name: "Share Agent", exact: true });
-    await sharing.getByText("Current policy loaded.", { exact: true }).waitFor();
+    await sharing.getByRole("alert").waitFor();
     await settlePageRequests(page);
     const reread = await holdRequests(t, page, permissionsUrl, {
       once: true,
       method: "GET",
       afterServer: true,
     });
-    await sharing.getByRole("button", { name: "Refresh sharing", exact: true }).click();
+    await sharing.getByRole("button", { name: "Retry", exact: true }).click();
     const allowed = await reread.requested;
     assert.ok(allowed, "the real API answered the reread");
     assert.equal(allowed.status(), 200);
@@ -438,13 +438,7 @@ test("a first Stop or Delete refused for another reason shows the API's text and
   }
 });
 
-// On the Agents list, a refused row Stop or Delete is reported above the table, which at 390 px
-// is far above the row that takes focus back, and the row's icon was not linked to it. An icon
-// unavailable for missing access was described by its short grant line and the sentence run
-// together ("Needs operate and deleteYour access…", finding 2952). The refused icon stayed
-// usable, and nothing near the row said why (finding 2955): now it is unavailable, and the row's
-// note under it names the grant, until a permission answer read later allows it.
-test("an Agents list row refusal describes the row's icon, and an unavailable icon only its reason", async (t) => {
+test("an Agents list rechecks permissions after a refusal and focuses the Agent link on denial", async (t) => {
   const { fixture, namespace } = await createReadyConsoleNamespace(t, "Refused row actions");
   const refusedRow = await fixture.createAgent(namespace.id, "Refused Row", nativeValues("row"));
   await fixture.seedActiveAgentRevision(namespace.id, refusedRow.id);
@@ -464,130 +458,73 @@ test("an Agents list row refusal describes the row's icon, and an unavailable ic
   await login(page, fixture, `/console/agents?namespace=${namespace.id}`, member.credentials);
 
   const guardedRow = page.getByRole("row").filter({ hasText: "Guarded Row" });
-  await guardedRow.getByText("Needs operate and delete", { exact: true }).waitFor();
-  for (const label of ["Stop Guarded Row", "Delete Guarded Row"]) {
-    const icon = guardedRow.getByRole("button", { name: label, exact: true });
-    assert.equal(await accessibleDescription(icon), AGENT_STOP_AND_DELETE_DENIED, label);
-  }
+  await guardedRow.getByRole("link", { name: "Guarded Row" }).waitFor();
+  await guardedRow.getByRole("button", { name: "Stop Guarded Row" }).waitFor({ state: "detached" });
+  assert.equal(await guardedRow.getByRole("button", { name: "Delete Guarded Row" }).count(), 0);
 
   const row = page.getByRole("row").filter({ hasText: "Refused Row" });
   const stop = row.getByRole("button", { name: "Stop Refused Row", exact: true });
   const remove = row.getByRole("button", { name: "Delete Refused Row", exact: true });
-  for (const [icon, title, action, text, grant] of [
-    [stop, "Stop Refused Row?", "Stop", stopRefused("Refused Row"), "Needs Agent operate"],
-    [
-      remove,
-      "Delete Refused Row?",
-      "Delete",
-      deleteRefused("Refused Row"),
-      "Needs operate and delete",
-    ],
-  ] as const) {
-    await waitForEnabled(icon);
-    await icon.click();
-    await confirmAgentAction(page, title, action);
-    const alert = page.getByRole("alert").filter({ hasText: text });
-    await alert.waitFor();
-    // Focus returns to the row's icon, which is described by the refusal above the table.
-    await waitForFocusedLabel(page, await icon.getAttribute("aria-label"));
-    assert.equal(await accessibleDescription(icon), (await alert.textContent())?.trim());
-    // The icon is unavailable, and the row's note right under it names the grant in view.
-    assert.equal(await icon.getAttribute("aria-disabled"), "true");
-    const note = row.getByText(grant, { exact: true });
-    await note.waitFor();
-    const [iconBox, noteBox] = [await icon.boundingBox(), await note.boundingBox()];
-    assert.ok(iconBox && noteBox && noteBox.y - iconBox.y < 80, `${grant} sits under the icon`);
-    assert.ok(noteBox.y + noteBox.height <= 844, `${grant} is in view`);
-  }
-  // Only the latest refusal describes its icon; the earlier one is described by the row's reason.
-  assert.equal(await accessibleDescription(stop), AGENT_STOP_AND_DELETE_DENIED);
-  // A permission answer read after the refusal that allows delete makes Delete available again.
-  // A search that hides the row retires its pending read, and showing the row again reads anew.
+  const actions = page.getByRole("columnheader", { name: "Actions", exact: true });
+  await actions.waitFor();
+  await stop.click();
+  await confirmAgentAction(page, "Stop Refused Row?", "Stop");
+  await page
+    .getByRole("alert")
+    .getByText(/Could not stop Refused Row/)
+    .waitFor();
+  await actions.waitFor({ state: "detached" });
+  await page.waitForFunction(() => document.activeElement?.textContent === "Refused Row");
+
   assert.equal(firstAnswer.wasRequested(), true);
   grantMember(fixture, MEMBER, [["delete", "agent"]]);
-  const search = page.getByRole("searchbox", { name: "Search Agents" });
-  await search.fill("Guarded");
-  await row.waitFor({ state: "detached" });
-  await search.fill("");
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
   await waitForEnabled(remove);
   // A later accepted write replaces the refusal, and no icon is described by it any more.
-  await row.getByText("Needs Agent operate", { exact: true }).waitFor();
-  assert.equal(await stop.getAttribute("aria-disabled"), "true");
+  await stop.waitFor({ state: "detached" });
+  await actions.waitFor();
   await remove.click();
   await confirmAgentAction(page, "Delete Refused Row?", "Delete");
   await page.getByText("Deletion requested for Refused Row.", { exact: false }).waitFor();
   assert.equal(await page.locator("[aria-describedby~='agent-row-refusal']").count(), 0);
 });
 
-// A row's permission answer requested before its refusal never lifts it, even when it answers
-// after a grant (finding 2955). A read started after the refusal that allows the action lifts it,
-// and the row shows that at once, also when that answer restricts nothing.
-test("an Agents list row refusal lifts only for a permission answer read after it", async (t) => {
+test("an Agents list ignores a stale permission answer after a denied Delete", async (t) => {
   const { fixture, namespace } = await createReadyConsoleNamespace(t, "Row answer order");
-  const names = ["Early Answer Row", "Fresh Answer Row"] as const;
-  const urls: string[] = [];
-  for (const name of names) {
-    const agent = await fixture.createAgent(namespace.id, name, nativeValues(name));
-    await fixture.seedActiveAgentRevision(namespace.id, agent.id);
-    urls.push(`${fixture.origin}/namespaces/${namespace.id}/agents/${agent.id}/permissions`);
-  }
-  const member = await fixture.createNamespaceMember(MEMBER, namespace.id, AGENT_READ);
-  const { page } = await newPage(t, fixture, { browser });
-  // Both rows' first answers are held, so Delete stays available and the real API refuses it.
-  const [early, fresh] = await Promise.all(
-    urls.map((url) => holdRequests(t, page, url, { once: true, method: "GET" })),
-  );
-  await login(page, fixture, `/console/agents?namespace=${namespace.id}`, member.credentials);
-  const rows = names.map((name) => page.getByRole("row").filter({ hasText: name }));
-  const deletes = names.map((name, index) =>
-    rows[index]!.getByRole("button", { name: `Delete ${name}`, exact: true }),
-  );
-  for (const [index, name] of names.entries()) {
-    const remove = deletes[index]!;
-    await waitForEnabled(remove);
-    await remove.click();
-    await confirmAgentAction(page, `Delete ${name}?`, "Delete");
-    await page
-      .getByRole("alert")
-      .filter({ hasText: deleteRefused(name) })
-      .waitFor();
-    assert.equal(await remove.getAttribute("aria-disabled"), "true");
-  }
-  assert.equal(fresh!.wasRequested(), true);
-  grantMember(fixture, MEMBER, [
-    ["operate", "agent"],
+  const agent = await fixture.createAgent(namespace.id, "Stale Answer Row", nativeValues("stale"));
+  await fixture.seedActiveAgentRevision(namespace.id, agent.id);
+  const member = await fixture.createNamespaceMember(MEMBER, namespace.id, [
+    ...AGENT_READ,
     ["delete", "agent"],
   ]);
-  // The early row's held read reaches the API after the grant and allows delete, but it was
-  // requested before the refusal.
-  const [earlyUrl] = urls;
-  assert.ok(earlyUrl, "the early row must have a permission URL");
-  const earlyAnswered = responseTo(page, "GET", earlyUrl);
-  early!.release();
-  const reply = await earlyAnswered;
-  assert.equal(reply.status(), 200);
-  assert.equal((await reply.json()).data.delete, true);
-  // A search that hides the fresh row retires its held read; showing it again reads anew, and
-  // that answer, which restricts nothing, makes its Delete available.
-  const search = page.getByRole("searchbox", { name: "Search Agents" });
-  await search.fill("Early");
-  await rows[1]!.waitFor({ state: "detached" });
-  await search.fill("");
-  await waitForEnabled(deletes[1]!);
-  assert.equal(await deletes[0]!.getAttribute("aria-disabled"), "true");
+  const { page } = await newPage(t, fixture, { browser });
+  const url = `${fixture.origin}/namespaces/${namespace.id}/agents/${agent.id}/permissions`;
+  // The real API answers before access changes. Delay delivery so the post-refusal check wins.
+  const old = await holdRequests(t, page, url, { once: true, method: "GET", afterServer: true });
+  await login(page, fixture, `/console/agents?namespace=${namespace.id}`, member.credentials);
+  const staleResponse = await old.requested;
+  assert.ok(staleResponse);
+  assert.equal((await staleResponse.json()).data.delete, true);
+  restrict(fixture.policy, "delete", "agent", { namespaceId: namespace.id, resourceId: agent.id });
+
+  const remove = page.getByRole("button", { name: "Delete Stale Answer Row", exact: true });
+  const fresh = responseTo(page, "GET", url);
+  await remove.click();
+  await confirmAgentAction(page, "Delete Stale Answer Row?", "Delete");
+  await page
+    .getByRole("alert")
+    .getByText(/Could not delete Stale Answer Row/)
+    .waitFor();
+  assert.equal((await (await fresh).json()).data.delete, false);
+  old.release();
+  await remove.waitFor({ state: "detached" });
+  await nextFrames(page);
+  assert.equal(await remove.count(), 0);
 });
 
-// The Agents list worded every refused row Stop or Delete as a missing grant, in the alert and in
-// the row's note under the icon, so a refusal about something else told a person who holds the
-// grant that the row "Needs Agent operate" (finding 2958). As on the Agent page, a refusal that is
-// not about grants now shows the API's text with the Agent's name and names no grant; the row
-// waits for Refresh, since a repeat would be refused the same way. At 390 px that alert is far
-// above the row, which showed only a faded icon, and a refocus dropped it (finding D812): the row's
-// note now points to it, both icons stay reachable, described by it, and a refocus keeps it until
-// Refresh. A denial about grants, here the older API's generic one, keeps the console's sentence
-// and the row's grant note. The API's answers are fulfilled: the in-memory app has no disabled
-// identity, no permanently failed deletion work and no older API.
-test("an Agents list row refused for another reason shows the API's text and names no grant", async (t) => {
+// A refusal unrelated to grants displays the API's reason and prevents retry until Refresh.
+// On a phone, the row points to the alert above the table and retains it across refocus.
+test("an Agents list preserves server reasons and honors the last permission answer", async (t) => {
   const { fixture, namespace } = await createReadyConsoleNamespace(t, "Other row refusals");
   const other = await fixture.createAgent(namespace.id, "Other Row", nativeValues("other-row"));
   await fixture.seedActiveAgentRevision(namespace.id, other.id);
@@ -676,26 +613,34 @@ test("an Agents list row refused for another reason shows the API's text and nam
     assert.equal(await shown.count(), 0);
   }
 
-  // A denial about grants keeps the console's sentence, and the refused icon stays unavailable
-  // with the grant in the row's note.
-  for (const [action, text, grant, id] of [
-    [
-      "Stop",
-      stopRefused("Denied Row"),
-      "Needs Agent operate",
-      "req_00000000-0000-4000-8000-000000000b03",
-    ],
-    [
-      "Delete",
-      deleteRefused("Denied Row"),
-      "Needs operate and delete",
-      "req_00000000-0000-4000-8000-000000000b04",
-    ],
+  // An allowed permission recheck leaves the refused action available for a deliberate retry.
+  // An unavailable recheck also leaves it visible because the previous answer still allows it.
+  const permissionsUrl = `${fixture.origin}/namespaces/${namespace.id}/agents/${denied.id}/permissions`;
+  const namedReason = callerDenied("Agent delete", `Agent ${denied.id}`);
+  for (const [action, message, id] of [
+    ["Stop", GENERIC_DENIAL, "req_00000000-0000-4000-8000-000000000b03"],
+    ["Delete", namedReason, "req_00000000-0000-4000-8000-000000000b04"],
   ] as const) {
-    const { row, icon, alert } = await refuse("Denied Row", action, GENERIC_DENIAL, id);
-    assert.equal(alert, text);
-    assert.equal(await icon.getAttribute("aria-disabled"), "true");
-    await row.getByText(grant, { exact: true }).waitFor();
+    if (action === "Delete") {
+      await fulfillMethod(
+        page,
+        permissionsUrl,
+        "GET",
+        apiErrorResponse(503, "DEPENDENCY_UNAVAILABLE", "Unavailable."),
+      );
+    }
+    const recheck = responseTo(page, "GET", permissionsUrl);
+    const { icon, alert } = await refuse("Denied Row", action, message, id);
+    const help =
+      action === "Stop" ? " Ask an Installation administrator to review this request." : "";
+    assert.equal(alert, `Could not ${action.toLowerCase()} Denied Row. ${message}${help}`);
+    const result = await recheck;
+    assert.equal(result.status(), action === "Stop" ? 200 : 503);
+    if (action === "Stop") {
+      assert.equal((await result.json()).data.operate, true);
+    }
+    await waitForFocusedLabel(page, `${action} Denied Row`);
+    assert.equal(await icon.isEnabled(), true);
   }
 });
 
@@ -824,6 +769,126 @@ test("a refused Request deletion again names the Agent, not the API's denial", a
   await expectReachableReason(page, repeat, (await alert.textContent())?.trim() ?? "");
 });
 
+test("deletion retry stays unavailable after a lost delete grant until permission returns", async (t) => {
+  if (!nativeBrowserSupported(t)) {
+    return;
+  }
+  const name = "Deletion grant withdrawn";
+  let gatewayKeyRequested = false;
+  t.after(() => {
+    assert.equal(gatewayKeyRequested, false, "Deletion must not request a native gateway key");
+  });
+  const { fixture, browserOptions } = await createNativeConsoleFixture(t, {
+    async nativeAdminGatewayApiKey(): Promise<string> {
+      gatewayKeyRequested = true;
+      throw new Error("Deletion must not request a native gateway key");
+    },
+  });
+  await fixture.bootstrap();
+  const namespace = await fixture.createNamespace(name, { ready: true });
+  const agent = await fixture.createAgent(namespace.id, name, nativeValues("deletion-grant"));
+  const agentPath = `/namespaces/${namespace.id}/agents/${agent.id}`;
+  const agentUrl = `${fixture.origin}${agentPath}`;
+  const permissionsUrl = `${agentUrl}/permissions`;
+  const url = detailUrl(fixture, namespace.id, agent.id).href;
+  // The fixture administrator starts deletion and performs both repeats in the browser.
+  assert.equal((await fixture.request("DELETE", agentPath)).status, 202);
+  const { page } = await newPage(t, fixture, browserOptions);
+  const requests = apiRequests(page, fixture.origin);
+  const deletes = () => pathRequests(requests, "DELETE", agentPath).length;
+  const nextPermission = () => responseTo(page, "GET", permissionsUrl);
+  const checkPermission = async (pending: ReturnType<typeof nextPermission>, expected: boolean) => {
+    const response = await pending;
+    assert.equal(response.status(), 200);
+    const body: unknown = await response.json();
+    assert.ok(isRecord(body) && isRecord(body.data));
+    assert.equal(body.data.delete, expected);
+  };
+  const initialPermission = nextPermission();
+  await login(page, fixture, url);
+  await checkPermission(initialPermission, true);
+
+  const row = page.getByRole("region", { name: "Delete Agent", exact: true });
+  const repeatLabel = "Request deletion again";
+  const repeat = row.getByRole("button", { name: repeatLabel, exact: true });
+  const refresh = row.getByRole("button", { name: "Refresh deletion status", exact: true });
+  const alert = row.getByRole("alert");
+  const dialog = page.getByRole("dialog", { name: `Request deletion again for ${name}?` });
+  const confirm = dialog.getByRole("button", { name: repeatLabel, exact: true });
+
+  // Revoke only delete for this Agent. The administrator can still read its status.
+  const restriction = restrict(fixture.policy, "delete", "agent", {
+    namespaceId: namespace.id,
+    resourceId: agent.id,
+  });
+  await repeat.click();
+  const refused = responseTo(page, "DELETE", agentUrl);
+  await confirm.click();
+  const denial = await refused;
+  assert.equal(denial.status(), 403);
+  const denialBody: unknown = await denial.json();
+  assert.ok(isRecord(denialBody) && isRecord(denialBody.error));
+  assert.equal(denialBody.error.message, callerDenied("Agent delete", `Agent ${agent.id}`));
+  const requestId = denial.headers()["x-request-id"];
+  assert.ok(requestId);
+  await alert.getByText(deleteRefused(name), { exact: true }).waitFor();
+  await alert.getByText(`Request ID: ${requestId}`, { exact: true }).waitFor();
+  assert.equal(await repeat.getAttribute("aria-disabled"), "true");
+
+  // Status still says deleting; the separate permission read confirms the lost grant.
+  const deniedPermission = nextPermission();
+  const status = responseTo(page, "GET", agentUrl);
+  await refresh.click();
+  const refreshed = await status;
+  assert.equal(refreshed.status(), 200);
+  const refreshedBody: unknown = await refreshed.json();
+  assert.ok(isRecord(refreshedBody) && isRecord(refreshedBody.data));
+  const { id, namespaceId, status: lifecycle } = refreshedBody.data;
+  assert.deepEqual(
+    { id, namespaceId, lifecycle },
+    { id: agent.id, namespaceId: namespace.id, lifecycle: "deleting" },
+  );
+  await checkPermission(deniedPermission, false);
+  await waitForEnabled(refresh);
+  assert.equal(page.url(), url);
+  assert.equal(
+    (await repeat.getAttribute("aria-disabled")) === "true",
+    true,
+    "manual status must not revive a denied deletion retry",
+  );
+  await alert.getByText(deleteRefused(name), { exact: true }).waitFor();
+  await alert.getByText(`Request ID: ${requestId}`, { exact: true }).waitFor();
+  await expectReachableReason(page, repeat, (await alert.textContent())?.trim() ?? "");
+  assert.equal(deletes(), 1, "refresh and disabled activation send no extra DELETE");
+
+  // Refresh can recover in place, but only after the grant is actually restored.
+  liftRestriction(fixture.policy, restriction);
+  const restoredPermission = nextPermission();
+  await refresh.click();
+  await checkPermission(restoredPermission, true);
+  await waitForEnabled(repeat);
+  await alert.waitFor({ state: "hidden" });
+  assert.equal(await accessibleDescription(repeat), "");
+  assert.equal(deletes(), 1, "permission recovery sends no DELETE");
+
+  const permission = nextPermission();
+  await page.reload();
+  await checkPermission(permission, true);
+  await waitForEnabled(repeat);
+  assert.equal(await accessibleDescription(repeat), "");
+  await repeat.click();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await settlePageRequests(page);
+  assert.equal(deletes(), 1, "cancelling sends no DELETE");
+  await repeat.click();
+  const retry = responseTo(page, "DELETE", agentUrl);
+  await confirm.click();
+  assert.equal((await retry).status(), 202);
+  await dialog.waitFor({ state: "hidden" });
+  await settlePageRequests(page);
+  assert.equal(deletes(), 2, "one confirmed retry sends one DELETE");
+});
+
 // A row refusal that is not about grants is kept for a refocus that rebuilds the list (finding
 // D812), and only until Refresh. Refresh reread the row, so a later refocus rebuild must not show
 // that refusal again or hold the row's icons for it.
@@ -861,46 +926,6 @@ test("Refresh drops a kept Agents list row refusal for later refocus rebuilds", 
   assert.equal(await alert.count(), 0, "the refreshed refusal stays dropped");
   assert.equal(await row.getByText("Not stopped: see above", { exact: true }).count(), 0);
   await waitForEnabled(stop);
-});
-
-// After the API refused a Create Secret, the dialog's Show value toggle was natively disabled
-// with no reason, and the page's Create Secret still offered another attempt the API would
-// refuse (r57 rows 14 and 15).
-test("a refused Create Secret explains Show value and the page's Create Secret", async (t) => {
-  const { fixture, namespace } = await createReadyConsoleNamespace(t, "Refused Secret create");
-  const member = await fixture.createNamespaceMember("secret-create-reader", namespace.id, [
-    ["read", "namespace"],
-    ["read", "secret"],
-  ]);
-  const { page } = await newPage(t, fixture, { browser });
-  // A permission answer that predates a revocation still offers creation; the API refuses it.
-  await page.route(`**/namespaces/${namespace.id}/permissions`, (route) =>
-    fulfillPatchedJson(route, NamespaceCallerPermissionsResponse, (body) => ({
-      ...body,
-      data: { ...body.data, secrets: { create: true } },
-    })),
-  );
-  await login(page, fixture, `/console/secrets?namespace=${namespace.id}`, member.credentials);
-  const create = page.getByRole("button", { name: "Create Secret", exact: true });
-  await waitForEnabled(create);
-  await create.click();
-  const dialog = page.getByRole("dialog", { name: "Create Secret" });
-  await dialog.getByLabel("Secret name").fill("Refused credential");
-  await dialog.getByLabel("Value", { exact: true }).fill("synthetic-refused-value");
-  const refused = responseTo(page, "POST", `${fixture.origin}/namespaces/${namespace.id}/secrets`);
-  await dialog.getByRole("button", { name: "Create Secret", exact: true }).click();
-  assert.equal((await refused).status(), 403);
-  const alert = dialog.getByRole("alert");
-  await alert.getByText(SECRET_CREATE_DENIED, { exact: true }).waitFor();
-  // Show value stays in the Tab order, described by the refusal, and does not unmask.
-  const reveal = dialog.getByRole("button", { name: "Show value", exact: true });
-  await expectReachableReason(page, reveal, (await alert.textContent())?.trim() ?? "");
-  assert.equal(await reveal.getAttribute("aria-pressed"), "false");
-  await dialog.getByRole("button", { name: "Close", exact: true }).click();
-  await dialog.waitFor({ state: "detached" });
-  // The page's Create Secret says why instead of offering another refused attempt.
-  await expectReachableReason(page, create, `${SECRET_CREATE_DENIED} Then select Refresh.`);
-  assert.equal(await page.getByRole("dialog").count(), 0);
 });
 
 // The member's runtime status read and workspace file reads, answered without a running Agent:

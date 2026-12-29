@@ -19,10 +19,12 @@ once, [authenticate to the API](#authenticate-to-the-production-api), and
 Prepare [Kubernetes](kubernetes.md) or [EKS infrastructure](eks-openshell-setup.md#prepare-aws-infrastructure), the
 [requirements below](#requirements), and
 [workspace routing](workspace-routing.md#requirements), including a GatewayClass.
-Private routing is enabled by default. The chart does not install Envoy Gateway,
+Private routing and managed channel egress are enabled by default. Prepare the
+[channel prerequisites](channel-egress.md)
+and matching Installation settings before installing the chart. Set
+`channelEgress.enabled: false` explicitly when channels are disabled. The chart does not install Envoy Gateway,
 Gateway API or Envoy CRDs, cert-manager, or the GatewayClass. Prepare those
-controllers first; create the service-key Secret and match Helm and Installation
-settings in [Prepare workspace access](#prepare-workspace-access) before Helm installation.
+controllers first; create the service-key Secret and configure routing in [Prepare workspace access](#prepare-workspace-access) before Helm installation.
 Start with the password profile and
 [native Agent administration](native-admin.md#requirements); optional
 [Google](google-sign-in.md) sign-in requires disabling native administration.
@@ -87,7 +89,7 @@ only when not using profiles. Continue through the shared checks and workspace a
 ### Shared credential and configuration checks
 
 First complete the [configuration setup](production-installation-preparation.md#configure-the-installation)
-for the intended protected input directory and prepare or select the YAML as directed there.
+and [prepare any retained values](#prepare-retained-values-for-a-fresh-install) in a new private directory.
 In the same Bash shell, run the complete [shared checks](production-installation-preparation.md#shared-bootstrap-pvc-and-configuration-checks),
 keep their validated exports, and continue to workspace access.
 
@@ -101,6 +103,16 @@ Render and validate changed inputs before provisioning below.
 
 ## Provision system Secrets and install
 
+First [prepare the private Secret Namespace](production-secret-namespace.md)
+if it appears in the reviewed render. This creates only the empty retained
+Namespace so its RBAC documents can pass the full server dry run below.
+
+Use the installation's private, approved kubeconfig. Its reviewed context must
+default to `openclaw-system`. Resources without `metadata.namespace` use that
+default. Configure this only in that private file; never
+change a shared or default kubeconfig. Do not add blanket `-n`: the render
+includes resources with other explicit namespaces.
+
 Run this whole block only if you have not attempted any of the Secret creates
 below. If you have already attempted a create, follow the recovery instructions
 after the block. Use the Bash shell where validation succeeded and the Secret
@@ -113,6 +125,15 @@ including the CA file when configured. Keep the existing auth secret. The server
 (
   if [ -z "${OCC_RENDERED_MANIFEST:-}" ]; then
     printf 'Run validation successfully in this Bash shell before provisioning.\n' >&2
+    exit 1
+  fi
+  if ! OCC_DRY_RUN_NAMESPACE="$(kubectl \
+    --kubeconfig "${KUBECONFIG_FILE:?Use the private installation kubeconfig}" \
+    --context "${CONTEXT:?Set the reviewed context}" \
+    config view --minify -o jsonpath='{.contexts[0].context.namespace}')" ||
+    [ "$OCC_DRY_RUN_NAMESPACE" != openclaw-system ]
+  then
+    printf 'The reviewed context must default to openclaw-system before dry run.\n' >&2
     exit 1
   fi
   if ! kubectl --kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" \
@@ -147,8 +168,8 @@ reuse the previous CA selection. Recheck the protected inputs, including the CA 
 its settings change. Keep the existing auth secret. Before repeating dry runs or
 any remaining creates, verify that previously created Secrets match the intended
 inputs and resolve any mismatch within the authorized change scope. When resuming
-after a create attempt, run the server dry run separately from the create
-commands. Only after it succeeds, run the create commands confirmed to
+after a create attempt, repeat the context-namespace check and server dry run
+separately from the create commands. Only after it succeeds, run the create commands confirmed to
 be outstanding. Continue only after all required Secrets match the intended inputs.
 
 These operator-owned Secrets are not synchronized automatically. The optional CA
@@ -197,6 +218,46 @@ Migration, API, and worker containers receive neither credential. Upgrades do no
 require the Secret. Editing it does not rotate credentials. Protect the retained
 source files or Secret according to your credential-retention policy.
 
+### Prepare retained values for a fresh install
+
+For profile-generated values, [render a new pair from the original JSON](installation-profiles.md#use-rendered-files).
+
+If manual values contain `bootstrap.password` or `bootstrap.serviceKey`, use a
+target chart version with Secret-backed bootstrap and its matching OCC CLI.
+This chart ignores the retired settings and skips PVC credential file output.
+Direct Helm reports this in its install notes. A plain `helm template` shows
+the rendered manifests without the note. OCC warns before recording intent.
+
+If the retained file lacks `bootstrap.credentials.secretName`, set it in a
+separate copy. Set `OCC_LEGACY_VALUES` to the protected file with that selection.
+Use an unused Secret name for OCC generation. For existing mode or direct
+Helm, [provision both Secret keys](production-installation-preparation.md#optional-supply-bootstrap-credentials)
+with credentials prepared for the fresh install. Keep any old PVC output files
+for recovery of the original Installation.
+
+Run the preview from the target release checkout with Helm installed. The command takes a local chart directory and a values file
+of at most 4 MiB. Use one YAML mapping with unique string keys and simple block
+entries for the retired settings. The command refuses anchors, aliases, merge
+keys, and explicit tags.
+
+```sh
+occ installation migrate-values --release oce --kube-namespace openclaw-system \
+  --chart deploy/helm/openclaw-enterprise --values "$OCC_LEGACY_VALUES"
+```
+
+After `Preview passed`, create a directory with mode `0700` outside the chart.
+Set `OCC_INPUT_DIRECTORY` to that directory and repeat with
+`--out "$OCC_INPUT_DIRECTORY/values.yaml"`.
+The command repeats the checks with the current inputs before it saves the
+`0600` file. Rendered resources, hooks and CRDs must match. It refuses an existing output path. If both
+retired settings are already absent, it reports that and creates no file. Pair the verified values
+with the reviewed `installation.yaml` and complete
+[configuration and workspace access checks](#configure-the-installation).
+
+Keep original values and receipts. Preserve older bootstrap recovery storage
+through [upgrade verification and the rollback window](production-upgrade.md#prepare-the-release).
+The offline command prepares a fresh install and leaves release state untouched.
+
 ### Install the control plane
 
 Exclude competing installs, upgrades and Job replacements. Use the [OCC CLI](../cli.md#connect-to-your-installation)
@@ -209,6 +270,8 @@ occ installation install --release oce --chart deploy/helm/openclaw-enterprise \
   --kube-namespace openclaw-system --values "$OCC_INPUT_DIRECTORY/values.yaml" \
   --receipt "$INSTALL_RECEIPT_DIRECTORY" --wait-timeout 5m
 ```
+
+If you prepared the private Secret Namespace, [verify its recorded UID and ownership](production-secret-namespace.md#verify-before-creating-credentials) after installation.
 
 After a lost response or refused release name, use the read-only
 [`occ installation plan` or `doctor`](production-handoff.md#resume-an-installation-in-progress)

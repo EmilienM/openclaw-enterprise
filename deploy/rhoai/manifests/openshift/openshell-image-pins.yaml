@@ -1,0 +1,20 @@
+# Image pin overlay for saved gateway values snapshots: re-apply the
+# reviewed OpenShell image digests over a snapshot so one taken before an
+# image bump cannot pin an older line against a newer chart. Overlay only;
+# never install this file alone. The offline tests cross-check these digests
+# against openshell-gateway-values.yaml.
+gateway:
+  image:
+    registry: quay.io
+    repository: opendatahub/odh-openshell-gateway
+    digest: sha256:17ec90ef33560be872d3a54a10ac80371cf79e8090eda26e0a3bceac2d164e71
+sandboxRuntime:
+  image:
+    registry: quay.io
+    repository: opendatahub/odh-openshell-sandbox
+    digest: sha256:42c10dd54814268bd5c01b94a0d3aa145007770fb7d93f3ecc1e2be2ba84379f
+supervisor:
+  image:
+    registry: quay.io
+    repository: opendatahub/odh-openshell-supervisor
+    digest: sha256:f1b635c8caa8c736e9426332aa350c238706157783a32e24837a19dce09300ba

@@ -81,7 +81,7 @@ done
 [[ -n "$oce" ]] || oce=${OCC_REV:-}
 [[ "$oce" =~ ^[a-f0-9]{40}$ ]] || { echo 'Set OCC_REV to the OCE revision this runtime image belongs to.' >&2; exit 1; }
 git -C "$source_checkout" merge-base --is-ancestor "$oce" origin/main 2>/dev/null || {
-  echo "OCE revision $oce (from $oce_from) is not on origin/main in $OCE_CHECKOUT; run git fetch origin main, or build the images instead." >&2
+  echo "OCE revision $oce (from $oce_from) is not on origin/main in $OCE_CHECKOUT; run git fetch origin main." >&2
   exit 1
 }
 if [[ -n "$openclaw" ]]; then

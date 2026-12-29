@@ -13,12 +13,36 @@ Users supply an Agent name, model, and model credential during creation. Role
 instructions live in each template's initial `AGENTS.md`. These presets do not
 provision integrations, credentials, additional team agents, or workloads.
 
-These Presets authenticate with a model API key (`harnessAuth.method: api_key`).
-Kubernetes Compute delivers that key as a Secret environment variable, which the
-OpenShell Sandbox Driver rejects, so the Presets deploy only on an Installation
-whose Sandbox Driver supplies Secret environment variables. On the profile in
-this directory, create Agents with the credential-source procedure in
-[the Agent guide](../agents/README.md#register-the-model-credential) instead.
+These Presets select API-key authentication (`harnessAuth.method: api_key`)
+and carry no credential. In the form, choose a ready model Credential Source
+or select **Add new credential…**; see
+[Create an Agent](../../../../docs/reference/console/create-and-deploy.md#create-an-agent).
+If the Console saves the Agent as a draft, take the tenant setup from
+[Select the tenant](../agents/README.md#select-the-tenant) (including the
+routing-label attachment), but set `OCC_NAMESPACE` to the Namespace you
+selected in the Console; that snippet's `default` selection is only an
+example. Then derive the identifiers the remaining steps use:
+
+```bash
+export OCC_NAMESPACE='<Namespace ID selected in the Console>'
+export TENANT_NAMESPACE="$(oc get namespaces \
+  -l "openclaw.dev/namespace=$OCC_NAMESPACE" -o json |
+  jq -er '.items | if length == 1 then .[0].metadata.name
+    else error("expected one tenant namespace") end')"
+export AGENT_NAME='<Agent display name used in the Console>'
+export AGENT_ID="$(deploy/rhoai/bin/occ agent list -o json |
+  jq -er --arg name "$AGENT_NAME" '[.[] | select(.name == $name)] |
+    if length == 1 then .[0].id else error("expected one matching Agent") end')"
+export AGENT_SA="agent-$(printf '%s' "$AGENT_ID" | sha256sum |
+  awk '{print substr($1, 1, 12)}')"
+```
+
+Complete [Deploy and verify](../agents/README.md#deploy-and-verify) before use.
+
+An invalid Preset file stops controller startup. Remove such a file, its
+`presets.files` entry, and its projected key from the api, worker, and
+initialization mount patches in the same update: a `presets.files` entry
+without its file, or a projected key without its file, each stops startup.
 
 ## Install across Namespaces
 
@@ -33,16 +57,24 @@ Preserve the previous Secret for rollback. Never save rendered Installation
 inputs or Secret manifests in this repository.
 
 The Helm chart projects only its selected Installation key. Its API and worker
-Deployments, and the pre-upgrade initialization Job that validates the
-Installation before Helm updates them, also need the three JSON keys projected
-into that same volume. `api-mounts.yaml`, `worker-mounts.yaml`, and
+Deployments, and the initialization Job that validates the Installation before
+each install and upgrade, also need the three JSON keys projected into that
+same volume. `api-mounts.yaml`, `worker-mounts.yaml`, and
 `initialization-mounts.yaml` are strategic merge patches for that purpose. The
 Job patch targets `oce-initialization`, the release name in this profile. They
 assume the Installation key is `installation.yaml`; adjust it, and the Job name,
-if using another. Apply the Job patch only on upgrades: a fresh install's Job
-does not read the Installation, and the chart renders no volume for it. Apply
-all three through the release's Kustomize/Helm post-render workflow, preserving
-all other projected items if the installation has any.
+if using another. Apply the two Deployment patches through the release's
+Kustomize/Helm post-render workflow, preserving all other projected items if
+the installation has any.
+
+The initialization Job is a Helm hook, and Helm 3 does not pass hooks to a
+post-renderer, so that workflow does not patch the Job. Without the three keys,
+its `installation-check` container refuses the Installation with
+`PRESET_FILE_INVALID`. Until the Job gets the files another way, add these
+Presets to one Namespace with
+[Create a Preset](../../../../docs/guides/topics/agent-presets.md#create-a-preset):
+each JSON file is the request body.
+
 Keep the new Secret name in private Helm `installation.secretName` values and
 refresh `controlPlane.installationChecksum`. Future Helm upgrades must retain
 these projection patches and the three JSON files in any replacement Secret.

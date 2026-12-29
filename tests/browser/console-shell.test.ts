@@ -8,6 +8,7 @@ import { waitFor } from "../helpers/wait-for.ts";
 import {
   accessibleDescription,
   fileBrowser,
+  hasFocus,
   holdRequests,
   login,
   newPage,
@@ -100,7 +101,8 @@ test("the desktop shell shows the sidebar surface, the current-page bar and the 
   });
 
   const current = page.locator('.nav a[aria-current="page"]');
-  assert.equal(await current.textContent(), "◇Agents");
+  assert.equal(await current.textContent(), "Agents");
+  assert.equal(await current.locator('svg.line-icon[aria-hidden="true"]').isVisible(), true);
   assert.deepEqual(await style(current, "backgroundColor", "color", "height"), {
     backgroundColor: selected,
     color: text,
@@ -303,6 +305,98 @@ test("Settings shows the account and session cards, and its Sign out ends the se
       `${size}: the session has ended`,
     );
   }
+});
+
+test("Console appearance follows the system until overridden and persists through sign-out", async (t) => {
+  const { fixture, page } = await openAgents(t, { ...desktop, colorScheme: "dark" });
+  await page.goto(new URL("/console/settings", fixture.origin).href);
+  const appearance = page.getByRole("combobox", { name: "Appearance", exact: true });
+  await appearance.waitFor();
+  const root = page.locator("html");
+  const scheme = async () => (await style(root, "colorScheme")).colorScheme;
+  const canvas = async () => (await style(root, "backgroundColor")).backgroundColor;
+
+  assert.equal(await appearance.inputValue(), "system");
+  const darkCanvas = await canvas();
+  await page.emulateMedia({ colorScheme: "light" });
+  const lightCanvas = await canvas();
+  assert.notEqual(lightCanvas, darkCanvas, "the existing page follows a system change");
+
+  await appearance.selectOption("dark");
+  assert.equal(await scheme(), "dark", "browser controls use the explicit appearance");
+  assert.equal(await canvas(), darkCanvas);
+  await page.reload();
+  assert.equal(await appearance.inputValue(), "dark");
+  assert.equal(await canvas(), darkCanvas);
+
+  await appearance.selectOption("light");
+  await page.emulateMedia({ colorScheme: "dark" });
+  assert.equal(await canvas(), lightCanvas, "the explicit Light choice wins over the system");
+  await appearance.selectOption("system");
+  assert.equal(await canvas(), darkCanvas);
+  await page.reload();
+  assert.equal(await appearance.inputValue(), "system", "System clears the saved override");
+
+  // Leave the device in Light so the signed-out page proves it loaded the browser override.
+  await page.emulateMedia({ colorScheme: "light" });
+  await appearance.selectOption("dark");
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).waitFor();
+  assert.equal(await canvas(), darkCanvas);
+
+  // Hold both modules so only the static shell can paint. Release appearance first
+  // to prove the saved choice can apply before the main Console loads.
+  const entry = await holdRequests(t, page, "**/console/console.mjs", { once: true });
+  const bootstrap = await holdRequests(t, page, "**/console/appearance.mjs", { once: true });
+  await page.reload({ waitUntil: "commit" });
+  await Promise.all([entry.requested, bootstrap.requested]);
+  try {
+    await page.getByText("Loading OpenClaw Enterprise…", { exact: true }).waitFor();
+    await page.waitForFunction(
+      () => globalThis.performance.getEntriesByName("first-contentful-paint").length > 0,
+      undefined,
+      { timeout: 5_000 },
+    );
+    assert.equal(
+      await canvas(),
+      lightCanvas,
+      "the static shell paints in System while assets wait",
+    );
+    bootstrap.release();
+    await waitFor(
+      () => "the stored Dark appearance on the public loading shell",
+      async () => (await canvas()) === darkCanvas,
+      5_000,
+    );
+  } finally {
+    bootstrap.release();
+    entry.release();
+  }
+  await page.getByRole("button", { name: "Sign in", exact: true }).waitFor();
+  assert.equal(await canvas(), darkCanvas);
+});
+
+test("Console changes appearance for the page when site storage is blocked", async (t) => {
+  const { fixture, page } = await openAgents(t, { ...phone, colorScheme: "light" });
+  // Simulate a browser that refuses access to its storage, including the initial read.
+  await page.addInitScript(() => {
+    Object.defineProperty(globalThis, "localStorage", {
+      get() {
+        throw new DOMException("Site storage is blocked", "SecurityError");
+      },
+    });
+  });
+  await page.goto(new URL("/console/settings", fixture.origin).href);
+  const appearance = page.getByRole("combobox", { name: "Appearance", exact: true });
+  assert.equal(await appearance.inputValue(), "system");
+  await appearance.selectOption("dark");
+  assert.equal((await style(page.locator("html"), "colorScheme")).colorScheme, "dark");
+  await page
+    .getByRole("status")
+    .getByText("Your browser could not save", { exact: false })
+    .waitFor();
+  await page.reload();
+  assert.equal(await appearance.inputValue(), "system");
 });
 
 // An account with no display name has its email as its name, and Settings showed it twice: Name
@@ -555,7 +649,7 @@ test("Namespaces read as a table whose rows open each Namespace's Agents", async
   const table = page.locator(".namespace-table");
   assert.deepEqual(await style(table, "borderTopWidth", "borderTopLeftRadius"), {
     borderTopWidth: "1px",
-    borderTopLeftRadius: "14px",
+    borderTopLeftRadius: "10px",
   });
   const head = table.locator(".namespace-table-head");
   assert.equal(await head.getAttribute("aria-hidden"), "true");
@@ -567,7 +661,7 @@ test("Namespaces read as a table whose rows open each Namespace's Agents", async
   ]);
   assert.equal(
     (await style(head, "backgroundColor")).backgroundColor,
-    await tokenColor(page, "--color-surface-2"),
+    await tokenColor(page, "--color-collection-header"),
   );
   const columns = await head
     .locator("span")
@@ -610,24 +704,78 @@ test("Namespaces read as a table whose rows open each Namespace's Agents", async
   // The keyboard reaches each row's link; the ring is drawn inside the table's clipped corners.
   const link = list.getByRole("link", { name: provisioning.name, exact: true });
   await page.locator("[data-create-namespace]").focus();
-  for (let step = 0; step < 6; step += 1) {
-    if (await link.evaluate((node) => node === globalThis.document.activeElement)) {
-      break;
-    }
+  await page.keyboard.press("Tab");
+  assert.equal(await hasFocus(page.getByRole("searchbox", { name: "Search Namespaces" })), true);
+  for (let step = 0; step < 5 && !(await hasFocus(link)); step += 1) {
     await page.keyboard.press("Tab");
   }
-  assert.equal(await link.evaluate((node) => node === globalThis.document.activeElement), true);
+  assert.equal(await hasFocus(link), true);
   const row = list.getByRole("listitem").filter({ hasText: provisioning.id });
   assert.deepEqual(await style(row, "outlineStyle", "outlineOffset"), {
     outlineStyle: "solid",
     outlineOffset: "-3px",
   });
+
+  // Namespace rows lead directly to Delete; plugin imports belong to the Plugins page.
+  assert.equal(await list.getByRole("button", { name: /Import plugin/ }).count(), 0);
+  await page.keyboard.press("Tab");
+  const action = row.getByRole("button", { name: `Delete ${provisioning.name}`, exact: true });
+  assert.equal(await action.evaluate((node) => node.matches(":focus-visible")), true);
+  assert.equal(
+    (await style(row, "backgroundColor")).backgroundColor,
+    await tokenColor(page, "--color-surface-hover"),
+  );
+  await page.emulateMedia({ forcedColors: "active" });
+  for (const focused of [row, action]) {
+    assert.deepEqual(await style(focused, "outlineStyle", "outlineWidth"), {
+      outlineStyle: "solid",
+      outlineWidth: "2px",
+    });
+  }
+  const other = list.getByRole("listitem").filter({ hasText: ready.id });
+  assert.equal((await style(other, "outlineStyle")).outlineStyle, "none");
+  await page.emulateMedia({ forcedColors: "none" });
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await link.evaluate((node) => node === globalThis.document.activeElement), true);
   await page.keyboard.press("Enter");
   await page.waitForURL(`**/console/agents?namespace=${provisioning.id}`);
 
-  // A phone puts status and the labelled date below the name, beside the deletion control.
   await page.goBack();
   await list.waitFor();
+
+  const dateLabel = list.locator(".namespace-cell-created .namespace-cell-label").first();
+  await page.setViewportSize({ width: 1101, height: 844 });
+  assert.equal(await head.isVisible(), true, "column headings are visible above 1100 px");
+  assert.ok((await visibleBox(dateLabel)).width <= 1, "the date uses the column heading");
+  await page.setViewportSize({ width: 1100, height: 844 });
+  assert.equal(await head.isVisible(), false, "row labels replace column headings at 1100 px");
+  assert.ok((await visibleBox(dateLabel)).width > 1, "the date has a visible row label");
+
+  // Just above the phone breakpoint, the sidebar leaves less room for the Namespace rows.
+  await page.setViewportSize({ width: 761, height: 844 });
+  const search = page.getByRole("searchbox", { name: "Search Namespaces" });
+  await search.fill(ready.name);
+  assert.equal(await list.getByRole("listitem").count(), 1);
+  const splitLink = list.getByRole("link", { name: ready.name, exact: true });
+  assert.equal(
+    await splitLink.evaluate((node) => {
+      const text = node.ownerDocument.createRange();
+      text.selectNodeContents(node);
+      return text.getClientRects().length;
+    }),
+    1,
+    "the Namespace name fits on one line beside the sidebar",
+  );
+  assert.equal(await head.isVisible(), false, "the cramped table headings give way to row labels");
+  await list.getByRole("button", { name: `Delete ${ready.name}`, exact: true }).click();
+  const deleteDialog = page.getByRole("dialog", { name: `Delete ${ready.name}?`, exact: true });
+  await deleteDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await deleteDialog.waitFor({ state: "hidden" });
+  await page.getByRole("button", { name: "Clear search", exact: true }).click();
+  assert.equal(await search.inputValue(), "");
+  await link.waitFor();
+
+  // A phone puts status and the labelled date below the name, beside the deletion control.
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(await head.isVisible(), false);
   const phoneRow = list.getByRole("listitem").filter({ hasText: ready.id });

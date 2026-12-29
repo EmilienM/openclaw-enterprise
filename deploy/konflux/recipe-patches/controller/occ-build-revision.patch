@@ -1,0 +1,13 @@
+diff --git a/Dockerfile b/Dockerfile
+index abe8548..fd84a08 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -38,7 +38,7 @@ RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
+ # full build base and its dependencies just to rewrite one HTML file.
+ FROM ${RUNTIME_BASE} AS console-build
+ WORKDIR /app
+-ARG OCC_BUILD_REVISION=""
++ARG OCC_BUILD_REVISION
+ COPY apps/controller/src/console/index.html apps/controller/src/console/index.html
+ COPY scripts/build-console-metadata.mjs scripts/build-console-metadata.mjs
+ RUN node scripts/build-console-metadata.mjs "$OCC_BUILD_REVISION"

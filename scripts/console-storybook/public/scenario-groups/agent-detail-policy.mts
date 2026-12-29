@@ -36,7 +36,9 @@ type PolicyState =
   | "readDenied"
   | "loading"
   | "noCredential"
+  | "repositoryLimits"
   | "protected"
+  | "box"
   | "withheldOne"
   | "withheldMany";
 
@@ -46,8 +48,8 @@ type AgentDetailPolicyScenario = {
   group: "Pages/Agent detail";
   name: string;
   path: string;
-  deployed: true;
-  candidateDeploymentStatus: "succeeded";
+  deployed: boolean;
+  candidateDeploymentStatus?: "succeeded";
   policyState: PolicyState;
   description: string;
   steps: string[];
@@ -76,6 +78,7 @@ export function createAgentDetailPolicyScenarios({
   const variants = [
     ["policyDenials", "ready", "Policy denials and reviewed network additions"],
     ["policyUnicodeExecutable", "unicode", "Unicode executable path remains complete"],
+    ["policyRepositoryLimits", "repositoryLimits", "Inspect Namespace repository limits"],
     ["policyDenialsMany", "many", "Two hundred denials with batch approval"],
     ["policyRulesPopulated", "populated", "Manage ten applied network rules"],
     [
@@ -136,7 +139,8 @@ export function createAgentDetailPolicyScenarios({
       "noCredential",
       "Policy logs unavailable without runtime credentials",
     ],
-    ["policyDenialsProtected", "protected", "Protected execution refuses network policy additions"],
+    ["policyDenialsProtected", "protected", "Managed credentials restrict a port at deployment"],
+    ["policyWholeAgentBox", "box", "Whole Agent network access with Strands Box"],
     [
       "policyDenialsWithheldOne",
       "withheldOne",
@@ -183,7 +187,7 @@ export function createAgentDetailPolicyScenarios({
           steps: [
             ...(state === "populated"
               ? [
-                  "At 1440px and 390px, open Manage rules and Tab to Add rule. Press Enter: Executable path receives focus. Tab to Add Port ranges and press Enter: the new Start port receives focus. Type 443; focus stays there and Tab reaches End port.",
+                  "At 1440px and 390px, open Manage rules and Tab to Add rule. Press Enter. Applies to receives focus and shows Whole Agent. Tab to Add Port ranges and press Enter: the new Start port receives focus. Type 443; focus stays there and Tab reaches End port.",
                   "Tab to Add Port ranges and press Space: focus moves to the second Start port. Tab to Remove Port ranges 1 and press Enter: focus moves to the surviving Start port. Add another range, then remove the last range with Space: focus returns to the previous Start port. With one range left, Remove is disabled and Tab from End port reaches Add Port ranges. Do not review, save, or apply during this check. Reset the story before other checks.",
                 ]
               : []),
@@ -236,11 +240,74 @@ export function createAgentDetailPolicyScenarios({
                 ],
               }
             : {}),
+          ...(state === "repositoryLimits"
+            ? {
+                policyCeiling: [],
+                description:
+                  "The Namespace permits read access to one repository and write access to another. These limits do not grant the Agent access.",
+                steps: [
+                  "Open View network limits. Check for example/application · read and example/tooling · write.",
+                  "Choose Done, then Manage rules. Check that the dialog shows network rules without repository controls.",
+                ],
+              }
+            : {}),
+          ...(state === "ready"
+            ? {
+                policyCeiling: [
+                  {
+                    id: "web",
+                    binary: "/**",
+                    host: "example.org",
+                    ports: [{ from: 443, to: 443 }],
+                  },
+                ],
+              }
+            : {}),
           ...(state === "protected"
             ? {
+                policyCeiling: [
+                  {
+                    id: "model",
+                    binary: "/**",
+                    host: "api.openai.com",
+                    ports: [
+                      { from: 443, to: 443 },
+                      { from: 8443, to: 8443 },
+                    ],
+                  },
+                ],
+                description:
+                  "A managed model binding limits port 443 to the Responses API. OpenShell can add credentials to a matching plaintext request.",
                 steps: [
-                  "Open Manage rules. The protected execution notice is visible, adding and editing are disabled, and live application is unavailable.",
-                  "A rule saved before protected execution applied blocks every protected deploy. Choose Remove saved network rules, review the removal, then Save for later and confirm the saved policy is empty.",
+                  "Open Manage rules and edit the saved rule. Keep Whole Agent. Add a port range with 8443 for both ports.",
+                  "Choose Review changes. Check the plaintext HTTP warning and confirm that api.openai.com:443 allows only POST /v1/responses. The saved rule includes 443 and 8443.",
+                  "Choose Save for later. Live application is unavailable. Reopen Manage rules and check both ports.",
+                ],
+              }
+            : {}),
+          ...(state === "box"
+            ? {
+                policyCeiling: [
+                  {
+                    id: "model",
+                    binary: "/**",
+                    host: "api.openai.com",
+                    ports: [{ from: 443, to: 443 }],
+                  },
+                  {
+                    id: "catalog",
+                    binary: "/**",
+                    host: "catalog.example.org",
+                    ports: [{ from: 8080, to: 8080 }],
+                  },
+                ],
+                description:
+                  "Strands Box applies a rule to every executable at the next deployment.",
+                steps: [
+                  "Open Manage rules, then Add rule. Check that Whole Agent appears without an executable selector.",
+                  "Enter catalog.example.org and add a port range with 8080 for both ports. Choose Review changes.",
+                  "Choose Save for later. Confirm the current version keeps its access until deployment.",
+                  "Add a rule for api.openai.com on port 443. Review changes and check that Strands Box sends credentials only over HTTPS for POST /v1/responses.",
                 ],
               }
             : {}),
@@ -367,7 +434,7 @@ export function createAgentDetailPolicyOutcomes({
     ["policyApplied", "applied", "Confirmed running policy"],
     ["policyRetryApplication", "failed", "Inspect then retry unconfirmed application"],
   ] satisfies [id: string, outcome: PolicyOutcome | undefined, name: string][];
-  const outcomes = variants.map(
+  const outcomes: PolicyEntry[] = variants.map(
     ([id, outcome, name]) =>
       [
         id,
@@ -387,6 +454,21 @@ export function createAgentDetailPolicyOutcomes({
         } satisfies AgentDetailPolicyScenario,
       ] satisfies PolicyEntry,
   );
+  outcomes.push([
+    "policyDenialsHistory",
+    {
+      ...disabled,
+      name: "Limited denial history",
+      policyDenialCount: 0,
+      policySuggestions: [{ ...policySuggestions[0]!, observations: 3 }],
+      description: "A suggested rule has three observations even though the log shows no denials.",
+      steps: [
+        "Check that Limited denial history appears below Denials with a count of zero.",
+        "Choose View suggestions. The suggested rule shows Observed 3 times.",
+        "Choose Refresh denials. The warning stays visible and the count stays at zero.",
+      ],
+    },
+  ]);
   const policyDenialsDisabled = {
     ...disabled,
     policyRuleCount: 10,

@@ -3,6 +3,12 @@
   "extends": ["github>red-hat-data-services/konflux-central//renovate/default-renovate.json5"],
   "packageRules": [
     {
+      "description": "The generated Konflux Dockerfiles carry the recipe's Debian image pins verbatim (upstream owns those, and deploy/konflux/assemble.py --check rejects edits to them); only the Hummingbird HI_* pins are ours to bump",
+      "matchFileNames": ["deploy/docker/Dockerfile.konflux.oce-*"],
+      "matchDepNames": ["!/^registry\\.access\\.redhat\\.com\\/hi\\/nodejs/"],
+      "enabled": false
+    },
+    {
       "description": "No Konflux build gates the OCE images yet, and the org default ignores tests when it automerges",
       "matchFileNames": ["deploy/docker/Dockerfile.konflux.oce-*"],
       "automerge": false

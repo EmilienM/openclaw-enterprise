@@ -1,0 +1,9 @@
+{
+  "name": "oce-controller-build-tools",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "corepack": "0.37.0",
+    "pnpm": "11.15.1"
+  }
+}

@@ -1,0 +1,28 @@
+# Fork tail on the recipe's runtime stage: Red Hat labels. The console theme
+# comes from the console-theme recipe patch, which every controller target
+# carries; the recipe ahead of this tail already installed it.
+FROM runtime AS konflux-oce-controller
+USER 0
+ARG HI_RUNTIME
+ARG HI_BUILDER
+ARG OCE_COMMIT
+ARG VARIANT=oce-controller
+ARG NAME=agentic-oce-controller
+ARG SUMMARY="Red Hat AI Agentic OpenClaw Enterprise Controller Image"
+# The labels and the console stamp need the source revision; the recipe stamps
+# from OCC_BUILD_REVISION, so fail the build when OCE_COMMIT is missing (the
+# recipe's console-build accepts an empty revision by design).
+RUN node -e 'if (!/^[a-f0-9]{40}$/.test(process.argv[1])) throw new Error("Invalid OCE build revision")' "${OCE_COMMIT}"
+LABEL io.openshell.hummingbird.runtime-image="${HI_RUNTIME}" \
+      io.openshell.harness.version="${OCE_COMMIT}" \
+      io.openshell.hummingbird.builder-image="${HI_BUILDER}" \
+      org.opencontainers.image.revision="${OCE_COMMIT}" \
+      name="${NAME}" \
+      com.redhat.component="${NAME}-container" \
+      summary="${SUMMARY}" \
+      description="${SUMMARY} built from OpenClaw Enterprise ${OCE_COMMIT}" \
+      io.k8s.display-name="${SUMMARY}" \
+      io.k8s.description="${SUMMARY}" \
+      io.openshift.tags="hummingbird openclaw-enterprise ${NAME}" \
+      distribution-scope="authoritative-source-only"
+USER node

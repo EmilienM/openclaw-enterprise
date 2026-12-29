@@ -5,7 +5,6 @@ import type {
   AuthorizationEvidence,
   ComputeDriver,
   IAMDriver,
-  OccApiRoute,
 } from "@openclaw-enterprise/contracts";
 import {
   NoActiveAgentRevisionError,
@@ -22,6 +21,7 @@ import type { IncomingMessage } from "node:http";
 import type { Socket } from "node:net";
 import { AdmissionFailure, type AdmittedCaller } from "../admission/admission-verifier.ts";
 import { hostnameMatchesSharedCookieDomain, type ControllerAuth } from "../auth/index.ts";
+import { nativeAdminGitCoauthor } from "../gateway/native-admin-git-coauthor.ts";
 import {
   proxyNativeAdminWebSocket,
   proxyNativeAdminHttp as streamNativeAdminHttp,
@@ -93,6 +93,9 @@ interface NativeAdminProxyResolution {
   readonly revisionId: string;
   readonly target: NativeAdminTarget;
   readonly gatewayBase: string;
+  readonly trustedHeaders: Readonly<Record<string, string>>;
+  readonly gitCoauthorHeadersToStrip: readonly string[];
+  readonly nativeSubject: string;
 }
 
 interface NativeAdminProxyDenial {
@@ -128,15 +131,14 @@ export const nativeAdminStatusOperation = {
   authorizationTarget: "agent",
   summary: "Resolve native admin UI launch availability for one Agent",
   tags: ["Agents"],
-  schema: {},
-} as unknown as OccApiRoute;
+} as const;
 export const nativeAdminReturnOperation = {
   ...nativeAdminStatusOperation,
   operationId: "resolveAgentNativeAdminReturn",
   path: "/native-admin/return/:agentKey",
   action: "openclaw.agents.native_admin.return",
   summary: "Resolve an authorized Agent from a copied native chat link",
-} as unknown as OccApiRoute;
+} as const;
 
 const nativeAdminParamsSchema = {
   type: "object",
@@ -176,11 +178,11 @@ export const nativeAdminStatusSchema = {
   operationId: nativeAdminStatusOperation.operationId,
   summary: nativeAdminStatusOperation.summary,
   description:
-    "Requires a human session with operate or administer permission on the exact Agent. Operate grants chat access; administer grants full native administration. Service API keys cannot launch or inspect native admin UI access.",
+    "Requires a human session with interact or administer permission on the exact Agent. Interact grants chat access. Administer grants full native administration. Service API keys cannot launch or inspect native admin UI access.",
   tags: [...nativeAdminStatusOperation.tags],
   security: [{ sessionCookie: [] }],
   "x-openclaw-permissions": [
-    { action: "operate", resourceKind: "agent", scope: "requested", condition: "native_chat" },
+    { action: "interact", resourceKind: "agent", scope: "requested", condition: "native_chat" },
     {
       action: "administer",
       resourceKind: "agent",
@@ -208,11 +210,11 @@ export const nativeAdminReturnSchema = {
   operationId: nativeAdminReturnOperation.operationId,
   summary: nativeAdminReturnOperation.summary,
   description:
-    "Requires a human session with operate or administer permission on the exact Agent. Operate grants chat access; administer grants full native administration. Unknown and inaccessible Agents both return 404. This lookup does not launch or start the Agent.",
+    "Requires a human session with interact or administer permission on the exact Agent. Interact grants chat access. Administer grants full native administration. Unknown and inaccessible Agents both return 404. This lookup does not launch or start the Agent.",
   tags: [...nativeAdminReturnOperation.tags],
   security: [{ sessionCookie: [] }],
   "x-openclaw-permissions": [
-    { action: "operate", resourceKind: "agent", scope: "requested", condition: "native_chat" },
+    { action: "interact", resourceKind: "agent", scope: "requested", condition: "native_chat" },
     {
       action: "administer",
       resourceKind: "agent",
@@ -335,14 +337,14 @@ export const nativeAdminLaunchOperation = {
   path: `${nativeAdminStatusOperation.path}/launch`,
   action: "openclaw.agents.native_admin.launch",
   summary: "Create a browser-bound native Agent launch",
-} as unknown as OccApiRoute;
+} as const;
 export const nativeAdminConfirmOperation = {
   ...nativeAdminLaunchOperation,
   operationId: "confirmAgentNativeAdmin",
   path: `${nativeAdminStatusOperation.path}/confirm`,
   action: "openclaw.agents.native_admin.confirm",
   summary: "Confirm a native Agent browser challenge",
-} as unknown as OccApiRoute;
+} as const;
 export function nativeAdminLaunchSchema(confirm: boolean): FastifySchema {
   return {
     operationId: confirm
@@ -557,7 +559,7 @@ export function createNativeAdminAccess(options: NativeAdminOptions) {
         iamDriverId: selectedIAMDriver().id,
         authorization: {
           principalId: resolution.actorId,
-          action: resolution.mode === "admin" ? "administer" : "operate",
+          action: resolution.mode === "admin" ? "administer" : "interact",
           resource: {
             kind: "agent",
             id: resolution.agentId,
@@ -579,6 +581,7 @@ export function createNativeAdminAccess(options: NativeAdminOptions) {
               ? {}
               : { closeReason: socketEvent.closeReason }),
             parentSessionId: resolution.parentSessionId,
+            subject: resolution.nativeSubject,
             mode: resolution.mode,
             revisionId: resolution.revisionId,
             host: resolution.target.host,
@@ -828,6 +831,8 @@ export function createNativeAdminAccess(options: NativeAdminOptions) {
         gatewayBase: resolution.gatewayBase,
         agentOrigin: resolution.target.origin,
         apiKey,
+        trustedHeaders: resolution.trustedHeaders,
+        gitCoauthorHeadersToStrip: resolution.gitCoauthorHeadersToStrip,
       };
     } catch {
       return undefined;
@@ -850,7 +855,13 @@ export function createNativeAdminAccess(options: NativeAdminOptions) {
         readonly status: "unsupported";
         readonly reason: "not-enabled" | "configuration" | "compute";
       } & NativeAdminTargetStatus)
-    | ({ readonly status: "available"; readonly gatewayBase: string } & NativeAdminTargetStatus);
+    | ({
+        readonly status: "available";
+        readonly gatewayBase: string;
+        readonly trustedHeaders: Readonly<Record<string, string>>;
+        readonly nativeSubject: string;
+        readonly managedConfig: boolean;
+      } & NativeAdminTargetStatus);
 
   // An exclusive Compute Driver stops the active revision's workload before a newer
   // revision starts, so nothing serves until that revision activates. If it fails, the
@@ -947,15 +958,26 @@ export function createNativeAdminAccess(options: NativeAdminOptions) {
       warnComputeOwnerMismatch(revision, compute);
       throw dependencyUnavailable();
     }
-    const endpoint =
-      mode === "admin"
-        ? compute.getGatewayEndpoint?.(revision)
-        : compute.getGatewayChatEndpoint?.(revision);
-    const gatewayBase = nativeAdminGatewayHttpBase(endpoint ?? "");
-    if (gatewayBase === undefined) {
+    const transport = await compute.getGatewayBrowserRequest?.(
+      revision,
+      { installationId, principalId: input.actorId, mode },
+      AbortSignal.timeout(NATIVE_ADMIN_PROXY_ADMISSION_TIMEOUT_MS),
+    );
+    const gatewayBase = nativeAdminGatewayHttpBase(transport?.endpoint ?? "");
+    if (transport === undefined || gatewayBase === undefined) {
       return { status: "unsupported", reason: "compute", agent, revision, target, mode };
     }
-    return { status: "available", agent, revision, target, gatewayBase, mode };
+    return {
+      status: "available",
+      agent,
+      revision,
+      target,
+      gatewayBase,
+      mode,
+      trustedHeaders: transport.headers,
+      nativeSubject: transport.subject,
+      managedConfig: revision.gatewayManagedMode && compute.supportsGatewayManagedMode === true,
+    };
   }
 
   async function resolveNativeAdminAgentHost(
@@ -1512,6 +1534,7 @@ export function createNativeAdminAccess(options: NativeAdminOptions) {
             id: access.parent.id,
             userId: access.parent.userId,
             expiresAt: access.parent.expiresAt.toISOString(),
+            accountProfile: access.parent.accountProfile,
           },
         };
       } else {
@@ -1519,6 +1542,7 @@ export function createNativeAdminAccess(options: NativeAdminOptions) {
           requestId: `nar_${randomUUID()}`,
           method: request.method ?? "GET",
           routeId: "nativeAdminProxy",
+          includeAccountProfile: true,
           requestedScope: { installationId },
           transport: {
             remoteAddress: request.socket.remoteAddress ?? "127.0.0.1",
@@ -1613,6 +1637,11 @@ export function createNativeAdminAccess(options: NativeAdminOptions) {
       if (requestAuthority !== new URL(resolved.target.origin).host.toLowerCase()) {
         return nativeAdminProxyDenial("session_invalid");
       }
+      const gitCoauthor = nativeAdminGitCoauthor(resolved.revision, session.accountProfile, {
+        subject: resolved.nativeSubject,
+        headers: resolved.trustedHeaders,
+        managedConfig: resolved.managedConfig,
+      });
       return {
         parentSessionId: session.id,
         mode: resolved.mode,
@@ -1624,6 +1653,9 @@ export function createNativeAdminAccess(options: NativeAdminOptions) {
         revisionId: resolved.revision.id,
         target: resolved.target,
         gatewayBase: resolved.gatewayBase,
+        trustedHeaders: { ...resolved.trustedHeaders, ...gitCoauthor.headers },
+        gitCoauthorHeadersToStrip: gitCoauthor.strip,
+        nativeSubject: resolved.nativeSubject,
       };
     } catch (error) {
       // A dependency outage (IAM or State) is not a denial, though its error class extends

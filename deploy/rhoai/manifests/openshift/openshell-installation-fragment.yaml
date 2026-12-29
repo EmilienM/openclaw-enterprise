@@ -6,7 +6,6 @@ backend:
       insecureTransport: network-policy
     drivers:
       sandbox: openshell-sandbox
-      credential_gateway: openshell-credentials
 drivers:
   compute:
     configuration:
@@ -24,42 +23,25 @@ drivers:
   sandbox:
     id: openshell-sandbox
     configuration:
-      gateway:
-        workspaceMode: operator
-        operatorNamespaceLabels:
-          openshell.ai/openclaw-workspace: "true"
-        operatorWorkspaceResources: []
-        networkPolicyResources:
-          - apiVersion: networking.k8s.io/v1
-            kind: NetworkPolicy
-            metadata:
-              name: allow-openshell-sandbox-callback
-            spec:
-              podSelector:
-                matchLabels:
-                  openshell.ai/managed-by: openshell
-                  openshell.ai/boundary-role: supervisor
-              policyTypes: [Egress]
-              egress:
-                - to:
-                    - namespaceSelector:
-                        matchLabels:
-                          kubernetes.io/metadata.name: openshell-system
-                      podSelector:
-                        matchLabels:
-                          app.kubernetes.io/name: openshell
-                          app.kubernetes.io/instance: openshell-gateway
-                  ports:
-                    - protocol: TCP
-                      port: 8080
+      gateway: {}
       kubernetes:
-        runtimeClassName: openshell-sandbox
         serviceAccount:
           mode: gatewayConfigured
         sandboxDataMount:
           subPath: workspace
-          mountPath: /sandbox/enterprise
+          mountPath: /sandbox/oce/workspace
           readOnly: false
+        # Sandbox Pod sizing. compute.configuration.resources.agent does not
+        # reach OpenShell Sandboxes: without this they run BestEffort, with no
+        # memory limit. No CPU limit: the request sets each Sandbox's share
+        # under contention, and a limit only adds CFS throttling. The driver
+        # sets ephemeral-storage itself (256Mi request, 1Gi limit).
+        agentResources:
+          requests:
+            cpu: 100m
+            memory: 1Gi
+          limits:
+            memory: 6Gi
       policy:
         process:
           runAsUser: "1000"
@@ -71,15 +53,27 @@ drivers:
                 ports: [443]
                 protocol: tcp
                 tls: skip
+              # gh resolves API operations (gh api, pr, repo clone) against this host.
+              - host: api.github.com
+                ports: [443]
+                protocol: tcp
+                tls: skip
+            # git HTTP helpers live under /usr/lib/git-core on Debian-based images
+            # and /usr/libexec/git-core on RPM-based runtimes; list both, as the
+            # controller's own git credential policy does.
             binaries:
               - path: /usr/bin/git
-      sandboxNamePrefix: os
-  credential_gateway:
-    id: openshell-credentials
-    configuration:
-      binaries:
-        - /app/node_modules/openclaw/node_modules/.pnpm/@openai+codex@0.164.0-linux-x64/node_modules/@openai/codex/vendor/x86_64-unknown-linux-musl/bin/codex
-      # Executables that may carry tool sources, such as a GitHub token for gh.
-      toolBinaries:
-        - /usr/local/bin/gh
-        - /usr/libexec/git-core/git-remote-http
+              - path: /usr/local/bin/gh
+              - path: /usr/lib/git-core/git-remote-http
+              - path: /usr/lib/git-core/git-remote-https
+              - path: /usr/libexec/git-core/git-remote-http
+              - path: /usr/libexec/git-core/git-remote-https
+  token_service:
+    id: occ
+    configuration: {}
+  # Required for Agent deploys: the OpenShell credential-delivery pair that
+  # stages model credentials inside the Sandbox. Shared registration with the
+  # Sandbox Driver; see docs/reference/drivers/selection.md#select-a-credential-proxy.
+  credential_proxy:
+    id: openshell-sandbox
+    implementation: openshell

@@ -1,9 +1,11 @@
 name: Konflux OCE Pins
 
-# The Konflux OCE images port deploy/runtime/Dockerfile and the root Dockerfile
-# to Hummingbird by hand. This check fails when an upstream sync changes either
-# recipe beyond its pins, or when the derived build-args drift from
-# deploy/runtime, so the port lands with the sync instead of breaking the build.
+# The Konflux OCE images assemble deploy/docker/Dockerfile.konflux.oce-* from
+# the upstream recipes with deploy/konflux/assemble.py. This check fails when
+# the committed Dockerfiles no longer match the recipes and the bases (an
+# upstream sync, a bases change or an uncarried digest bump), or when the
+# derived OpenClaw source pins drift from deploy/runtime/openclaw-source.json,
+# while the controller snapshot is refreshed separately after automatic syncs.
 
 on:
   pull_request:
@@ -13,8 +15,11 @@ on:
       - Dockerfile
       - deploy/docker/Dockerfile.konflux.oce-*
       - deploy/konflux/**
+      - prefetch-input/oce-controller/**
       - deploy/runtime/**
       - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
   push:
     branches: [main]
     paths:
@@ -22,8 +27,14 @@ on:
       - Dockerfile
       - deploy/docker/Dockerfile.konflux.oce-*
       - deploy/konflux/**
+      - prefetch-input/oce-controller/**
       - deploy/runtime/**
       - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+  # deploy/konflux/refresh-pins.sh dispatches the check on its branch, because
+  # pushes made with the workflow token start no workflows.
+  workflow_dispatch:
 
 concurrency:
   group: konflux-oce-pins-${{ github.workflow }}-${{ github.ref }}
@@ -40,12 +51,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The review baseline is read from history with git show.
-          fetch-depth: 0
           persist-credentials: false
+          fetch-depth: 2
+      - name: Verify frozen controller lock and npm publication times
+        run: |
+          # On pull_request, HEAD is GitHub's merge commit and HEAD^1 is the base.
+          # Always verify main pushes, manual dispatches and the bot refresh PR.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_HEAD_REF" != konflux/oce-pins-refresh ]] &&
+             git diff --quiet HEAD^1 HEAD -- prefetch-input/oce-controller/; then
+            echo "Controller inputs unchanged. The post-sync refresh handles root lock changes."
+            python3 deploy/konflux/release-times.py --check-policy
+            exit 0
+          fi
+          python3 deploy/konflux/release-times.py --check
       - name: Unit tests
-        run: python3 -m unittest -v deploy/konflux/test_oce_pins.py
-      - name: Pins and recipe drift
+        run: python3 -m unittest -v deploy/konflux/test_oce_pins.py deploy/konflux/test_assemble.py
+      - name: Pins derived from the source manifest
         run: python3 deploy/konflux/oce_pins.py --check
+      - name: Check controller context patches and generated Dockerfiles
+        run: python3 deploy/konflux/assemble.py --check
       - name: Shell scripts
         run: shellcheck -S warning -x deploy/konflux/*.sh deploy/konflux/*/*.sh

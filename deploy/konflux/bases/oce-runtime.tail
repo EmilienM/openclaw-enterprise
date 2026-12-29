@@ -1,0 +1,25 @@
+# Fork labels on the container platform. This tail opens no stage: its lines
+# continue the recipe's final stage, because a stage on top of the recipe makes
+# the builder materialize the full image once more before the final squash,
+# and the build nodes sit at the edge of their ephemeral disk. The controller
+# keeps a tail stage; its build has room to spare.
+ARG HI_RUNTIME
+ARG HI_BUILDER
+ARG OCE_COMMIT
+ARG OPENCLAW_COMMIT
+ARG VARIANT=oce-runtime
+ARG NAME=agentic-oce-runtime
+ARG SUMMARY="Red Hat AI Agentic OpenClaw Enterprise Runtime Image"
+LABEL io.openshell.sandbox.harness="${VARIANT}" \
+      io.openshell.harness.version="${OPENCLAW_COMMIT}" \
+      io.openshell.hummingbird.runtime-image="${HI_RUNTIME}" \
+      io.openshell.hummingbird.builder-image="${HI_BUILDER}" \
+      org.opencontainers.image.revision="${OCE_COMMIT}" \
+      name="${NAME}" \
+      com.redhat.component="${NAME}-container" \
+      summary="${SUMMARY}" \
+      description="${SUMMARY} with OpenClaw ${OPENCLAW_COMMIT} and Codex ${OPENAI_CODEX_VERSION}" \
+      io.k8s.display-name="${SUMMARY}" \
+      io.k8s.description="${SUMMARY}" \
+      io.openshift.tags="hummingbird openclaw openclaw-enterprise ${NAME}" \
+      distribution-scope="authoritative-source-only"

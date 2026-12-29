@@ -4,16 +4,17 @@ import { once } from "node:events";
 import { request } from "node:http";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
+import { join } from "node:path";
 import test from "node:test";
 import { chromium, type Browser, type Page } from "playwright";
-import { authenticatedHeaders } from "../helpers/auth-session.mjs";
+import { authenticatedHeaders } from "../helpers/auth-session.ts";
 import { launchTrustingBrowser } from "../helpers/dev-up-keycloak.mjs";
 import {
   assertNativeWebSocketRejected,
   assertSocketClosesAfterMutation,
   createApi,
   createNativeAgent,
-  createReadOperateSession,
+  createAgentPermissionSession,
   ensureBootstrap,
   listen,
   nativeGet,
@@ -74,12 +75,12 @@ test(
     const target = await createNativeAgent(seed, admin, upstream);
     const other = await createNativeAgent(seed, admin, upstream);
     const { namespace, agent, revision, native } = target;
-    const { principal } = await createReadOperateSession(
+    const { principal } = await createAgentPermissionSession(
       seed,
       namespace.id,
       agent.id,
       "browser",
-      "administer",
+      ["read", "interact"],
     );
     const role = `native-discovery-${randomUUID()}`;
     await seed.pool.query(
@@ -108,7 +109,9 @@ test(
       "oidc",
       "10101",
     );
-    const browser: Browser = await launchTrustingBrowser(chromium, upstream.directory, {
+    // Exercise Chromium startup under a long fixture path.
+    const browserRoot = join(upstream.directory, "nested-".repeat(16));
+    const browser: Browser = await launchTrustingBrowser(chromium, browserRoot, {
       caFiles: [upstream.certPath],
       hosts: [origin, native.origin].map((url) => ({
         host: new URL(url).hostname,
@@ -171,7 +174,7 @@ test(
     });
     const launch = async (tab: Page) => {
       const popup = tab.waitForEvent("popup");
-      await tab.getByRole("link", { name: "Open Agent UI" }).click();
+      await tab.getByRole("link", { name: "Open chat", exact: true }).click();
       return popup;
     };
     const firstWindow = launch(page);
@@ -183,7 +186,7 @@ test(
         `/chat/main/test-session-${randomUUID().replaceAll("-", "")}`,
         native.origin,
       );
-      const expectedPath = `/namespaces/${namespace.id}/agents/${agent.id}${namedUrl.pathname}`;
+      const expectedPath = `/native-browser/namespaces/${namespace.id}/agents/${agent.id}${namedUrl.pathname}`;
       const reachedNamedPage = (from: number) =>
         upstream.requests
           .slice(from)
@@ -264,6 +267,7 @@ test(
       socket.destroy();
     });
     assert.equal(upstream.upgrades.at(-1)?.headers.cookie, undefined);
+    assert.equal(upstream.upgrades.at(-1)?.headers["x-openclaw-scopes"], "operator.sessions.write");
     await assertSocketClosesAfterMutation(socket, async () => {
       const ended = await api.app.inject({
         method: "POST",

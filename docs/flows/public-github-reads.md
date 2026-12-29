@@ -1,7 +1,7 @@
 ---
 created: "2026-10-15"
-updated: 2026-11-14
-last_updated_session: authoring-run/b8058a93-be93-46c4-a823-6c9397935811
+updated: "2026-12-16"
+last_updated_session: "authoring-run/90742a0c-83ff-45c0-bf50-0488906ae75c"
 ---
 
 # Public GitHub read flow
@@ -42,7 +42,7 @@ graph TD
 
 ### 1. Compose a private Service and an eligible Agent revision
 
-`packages/occ/src/index.ts` asks the selected Compute Driver for side-effect-free
+`packages/occ/src/deployment-revision.ts:prepareComputeRevision` asks the selected Compute Driver for side-effect-free
 admission facts before storing the Agent revision. Kubernetes Compute freezes a digest of
 the configured reader peer only for a dedicated Codex Agent revision with an explicit
 IP allow in its authored proxy. A deny that might match withholds the capability.
@@ -100,9 +100,8 @@ the admitted Compute-owned Harness before resolving the current Sandbox; an
 unavailable or changed Sandbox still leaves ancillary cleanup unfinished and
 reports an error. A new Agent revision is needed to select a replacement peer.
 
-Selecting a Credential Proxy alone does not reject an unprotected revision or
-withdraw its reader grant. `validateExecutionAdmission` checks each revision's
-durable decision. Protected revisions still cannot select the anonymous reader.
+Selecting a Credential Proxy alone does not withdraw a revision's reader grant.
+`validateExecutionAdmission` checks the revision's own credential configuration.
 
 ## Debugging and Verification
 
@@ -122,6 +121,8 @@ durable decision. Protected revisions still cannot select the anonymous reader.
 
 ## Changelog
 
+- 2026-12-16 00:21: Identify revisions that retain reader access. (authoring-run/90742a0c-83ff-45c0-bf50-0488906ae75c - 3115e35ba8476b7b49a147e0fe13b4b6a1fe61d9)
+- 2026-11-20 19:04: Refresh sources. (authoring-run/8a8bde8b-71de-4de5-80bf-e32f0e335c34 - 220f62d86ceb3dfc6f66dbee7c6f86cda50e5d05)
 - 2026-11-14 13:26: Point profile rendering to its strict TypeScript owner in the accompanying change. (authoring-run/b8058a93-be93-46c4-a823-6c9397935811 - cc06a6ec22b7071dc7913086a0d891da53d8f8be)
 
 - 2026-11-12 10:58: Preserve unprotected admission when a Credential Proxy is selected. (authoring-run/1e8e6ab1-7c1b-4d49-a362-2dc060e32bbb - aea0cb511)

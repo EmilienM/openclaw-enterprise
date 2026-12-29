@@ -1,0 +1,108 @@
+# Base stages for the runtime image. The build base provides what
+# docs/guides/deploy/image-bases.md requires (corepack, Git, a C and C++
+# toolchain with make and Python 3, Bash, curl, tar, gzip, xz, ps and the GNU
+# core and find utilities), plus openssl and prlimit for the bridge tests.
+FROM ${HI_BUILDER} AS hummingbird-build-base
+USER 0
+ENV COREPACK_HOME=/opt/corepack
+# Rootless builds hide the cgroup memory limit, so name the tsdown heap.
+ENV OPENCLAW_TSDOWN_MAX_OLD_SPACE_MB=6144
+ARG COREPACK_VERSION=0.37.0
+ARG COREPACK_SHA256=6d6d915f2ff791d251248003ba839842735be525adec278f7058755c51f5ef60
+RUN dnf install -y --setopt=install_weak_deps=False --setopt=tsflags=nodocs \
+        git-core gcc-c++ make python3 tar gzip xz findutils procps-ng \
+        openssl util-linux \
+    && dnf clean all
+# Pin corepack itself: npm install -g corepack tracks the moving latest tag, so
+# two builds of one commit could run different code. The packageManager hashes
+# verify pnpm, not corepack.
+RUN /bin/bash -euo pipefail <<'EOF'
+curl -fsSL --retry 6 --retry-all-errors "https://registry.npmjs.org/corepack/-/corepack-${COREPACK_VERSION}.tgz" -o /tmp/corepack.tgz
+echo "${COREPACK_SHA256}  /tmp/corepack.tgz" | sha256sum --check --strict
+npm install -g /tmp/corepack.tgz
+rm /tmp/corepack.tgz
+corepack --version | grep -qx "${COREPACK_VERSION}"
+EOF
+# Hummingbird's /usr/bin/node resolves to a path ending in node-24; the bridge
+# tests expect the node binary at a path ending in node.
+RUN ln "$(readlink -f /usr/bin/node)" /usr/local/bin/node \
+    && test -x /usr/local/bin/node
+# The builder image ships no node user; recipe targets that build on the base
+# and switch to it (the repository-credentials-service target) need it.
+RUN echo 'node:x:1000:1000:node:/home/node:/bin/bash' >> /etc/passwd \
+    && echo 'node:x:1000:' >> /etc/group \
+    && install -d -o node -g node -m 755 /home/node
+
+FROM hummingbird-build-base AS hummingbird-tini
+ARG TINI_VERSION=0.19.0
+ARG TINI_SOURCE_SHA256=0fd35a7030052acd9f58948d1d900fe1e432ee37103c5561554408bdac6bbf0d
+WORKDIR /build
+# Only this downstream stage needs cmake; the recipe does not.
+RUN dnf install -y --setopt=install_weak_deps=False --setopt=tsflags=nodocs cmake && dnf clean all
+RUN /bin/bash -euo pipefail <<'EOF'
+curl -fsSL "https://github.com/krallin/tini/archive/refs/tags/v${TINI_VERSION}.tar.gz" -o tini.tar.gz
+echo "${TINI_SOURCE_SHA256}  tini.tar.gz" | sha256sum --check --strict
+tar -xzf tini.tar.gz --strip-components=1
+# tini's CMakeLists predates CMake 4's minimum policy version.
+cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release .
+make tini
+./tini --version | grep -q "tini version ${TINI_VERSION}"
+install -D -m 0755 tini /out/usr/bin/tini
+EOF
+
+FROM ${HI_RUNTIME} AS hummingbird-runtime-base
+USER 0
+ENV HOME=/home/node
+# A selected cargo needs a C compiler and libc headers to link through, as in
+# the Debian runtime base. deploy/konflux/oce_pins.py derives this list from
+# deploy/runtime/additional-download-clients.json, so a selection change lands
+# with the pins refresh.
+ARG HUMMINGBIRD_RUNTIME_DEVTOOLS=
+RUN --mount=type=bind,from=hummingbird-build-base,target=/builder /bin/bash -euo pipefail <<'EOF'
+builder_tool() {
+    local tool=$1
+    shift
+    LD_LIBRARY_PATH=/builder/lib64:/builder/usr/lib64 RPM_CONFIGDIR=/builder/usr/lib/rpm \
+        "/builder/usr/bin/${tool}" "$@" < /dev/null
+}
+# Hummingbird's Node.js loads full ICU data from nodejs24-full-i18n; without it
+# Intl.Segmenter crashes Node, and OpenClaw's Slack formatting segments reply text.
+# The package requires the base image's exact nodejs24 build, so install that EVR
+# instead of letting dnf upgrade Node off the pinned base.
+node_evr="$(builder_tool rpm --root=/ -q --qf '%{EVR}' nodejs24)" ||
+    {
+        echo "nodejs24 is not installed in the base image" >&2
+        exit 1
+    }
+builder_tool dnf install -y \
+    --installroot=/ \
+    --setopt=reposdir=/builder/etc/yum.repos.d \
+    --setopt=install_weak_deps=False \
+    --setopt=tsflags=nodocs \
+    git-core curl openssh-clients libgomp python3 procps-ng tar gzip util-linux \
+    "nodejs24-full-i18n-${node_evr}" ${HUMMINGBIRD_RUNTIME_DEVTOOLS}
+installed_evr="$(builder_tool rpm --root=/ -q --qf '%{EVR}' nodejs24)"
+[[ ${installed_evr} == "${node_evr}" ]] ||
+    {
+        echo "dnf moved nodejs24 from ${node_evr} to ${installed_evr}" >&2
+        exit 1
+    }
+node -e 'if ([...new Intl.Segmenter("en", {granularity: "grapheme"}).segment("\u{1F469}\u{1F3FD}\u200D\u{1F4BB}")].length !== 1) throw new Error("Intl.Segmenter needs nodejs24-full-i18n");'
+rm -rf /var/cache/dnf /var/cache/yum /var/cache/libdnf5 /var/log/dnf5.log /run/dnf
+find / -xdev -path /builder -prune -o -type f -perm /6000 -exec chmod ug-s {} +
+EOF
+COPY --from=hummingbird-tini /out/ /
+RUN /bin/bash -euo pipefail <<'EOS'
+echo 'node:x:1000:1000:node:/home/node:/bin/bash' >> /etc/passwd
+echo 'node:x:1000:' >> /etc/group
+install -d -o node -g node -m 755 /home/node
+ln "$(readlink -f "$(command -v node)")" /usr/local/bin/node
+test "$(/usr/local/bin/node -p 'require("fs").readlinkSync("/proc/self/exe")')" = /usr/local/bin/node
+/usr/bin/tini --version
+/usr/bin/git --version
+# The Konflux README tells operators to name this path in policies; fail the
+# build when the resolved Python path moves.
+test "$(readlink -f /usr/bin/python3)" = /usr/bin/python3.14
+EOS
+
+

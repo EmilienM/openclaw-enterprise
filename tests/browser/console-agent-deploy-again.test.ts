@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import type { BrowserContextOptions, Page } from "playwright";
+import type { BrowserContextOptions, Page, Request } from "playwright";
 import type {
   Agent,
   AgentRevision,
@@ -11,7 +11,7 @@ import type {
 } from "../../packages/contracts/src/index.ts";
 
 import { InMemoryAuditSink } from "../../packages/audit/src/index.ts";
-import { apiErrorResponse, proxyErrorResponse } from "../helpers/api-error.mjs";
+import { apiErrorResponse, proxyErrorResponse } from "../helpers/api-error-response.ts";
 import { grantRole } from "../helpers/iam-grants.ts";
 import { createRuntimeLogComputeDriver } from "../helpers/runtime-logs.ts";
 import {
@@ -38,6 +38,8 @@ import {
 import { responseTo } from "./console-action-helpers.ts";
 import { replyWithDifferentAgentId } from "./console-agents-test-support.ts";
 import { createReadyConsoleNamespace } from "../helpers/console-ready-namespace.ts";
+import { createConsoleRepositoryLaunchFixture } from "../helpers/console-repository-launch.ts";
+import { createHarnessConfiguration } from "../helpers/harness-configuration.ts";
 import {
   GENERIC_DENIAL,
   OVERVIEW_REFRESH_FAILED,
@@ -523,16 +525,38 @@ const failure = (status: 429 | 403 | 503) =>
       : apiErrorResponse(503, "DEPENDENCY_UNAVAILABLE", "Try again.");
 const UNAVAILABLE = failure(503);
 
+async function createVersionFixture(
+  t: TestContext,
+  name: string,
+  { older = false, recordOperations = false } = {},
+) {
+  const { fixture, namespace: namespaceValue }: { fixture: ConsoleFixture; namespace: unknown } =
+    await createReadyConsoleNamespace(t, name, { recordOperations });
+  const namespace = resourceId(namespaceValue);
+  const agent = resourceId(
+    await fixture.createAgent(namespace.id, `${name} Agent`, nativeValues("v1")),
+  );
+  const current = resourceId(
+    (await fixture.seedActiveAgentRevision(namespace.id, agent.id)).revision,
+  );
+  const previous = older ? resourceId(await fixture.deployAgent(namespace.id, agent.id)) : null;
+  const next = numberedRevision(await fixture.deployAgent(namespace.id, agent.id));
+  const { page } = await newPage(t, fixture, { browser });
+  return { fixture, namespace, agent, current, previous, next, page };
+}
+
 async function deployingVersion(
   t: TestContext,
   name: string,
   {
     status = "running",
     older = false,
+    hideCurrent = false,
     beforeLogin,
   }: {
     status?: "queued" | "running" | "succeeded";
     older?: boolean;
+    hideCurrent?: boolean;
     beforeLogin?: (
       page: Page,
       resources: {
@@ -544,18 +568,14 @@ async function deployingVersion(
     ) => ReturnType<Page["route"]>;
   } = {},
 ) {
-  const { fixture, namespace: namespaceValue }: { fixture: ConsoleFixture; namespace: unknown } =
-    await createReadyConsoleNamespace(t, name);
-  const namespace = resourceId(namespaceValue);
-  const agent = resourceId(
-    await fixture.createAgent(namespace.id, `${name} Agent`, nativeValues("v1")),
+  const { fixture, namespace, agent, current, previous, next, page } = await createVersionFixture(
+    t,
+    name,
+    { older },
   );
-  const current = resourceId(
-    (await fixture.seedActiveAgentRevision(namespace.id, agent.id)).revision,
-  );
-  const previous = older ? resourceId(await fixture.deployAgent(namespace.id, agent.id)) : null;
-  const next = numberedRevision(await fixture.deployAgent(namespace.id, agent.id));
-  const { page } = await newPage(t, fixture, { browser });
+  if (hideCurrent) {
+    denyRevisionRead(fixture, namespace, current);
+  }
   const record: {
     status: "queued" | "running" | "succeeded" | "failed";
     fail: false | 503 | 403 | 429;
@@ -601,15 +621,52 @@ async function deployingVersion(
   const outcome = { queued: "Queued", running: "In progress", succeeded: "Completed" }[status];
   await summary.getByText(`v${next.revision} · ${outcome}`, { exact: true }).waitFor();
   if (status !== "succeeded") {
-    await page
-      .getByText(
-        "Deploying version · read-only admitted snapshot. It becomes the current version only if its deployment completes.",
-        { exact: true },
-      )
-      .waitFor();
+    await page.getByText(/^Deploying version · read-only admitted snapshot/).waitFor();
   }
   return { fixture, namespace, agent, current, previous, next, page, record, summary };
 }
+
+test("The latest snapshot stays read-only without a deployment label until its first successful read", async (t) => {
+  const { fixture, namespace, agent, next, page } = await createVersionFixture(
+    t,
+    "First status read",
+    { recordOperations: true },
+  );
+  const recordUrl = deploymentRecordUrl(fixture, namespace.id, agent.id, next.id);
+  const firstRead = await holdRequests(t, page, recordUrl, {
+    method: "GET",
+    once: true,
+    fulfill: UNAVAILABLE,
+  });
+  await login(page, fixture, detailUrl(fixture, namespace.id, agent.id, next.id, "configuration"));
+  await firstRead.requested;
+  const summary = page.getByRole("region", { name: "Agent state at a glance" });
+  const notice = page.locator(".version-selection-notice");
+  async function checkUnresolved(status: string) {
+    await summary.getByText(`v2 · ${status}`, { exact: true }).waitFor();
+    await notice.waitFor();
+    const text = await notice.innerText();
+    assert.match(text, /read-only/i);
+    assert.doesNotMatch(text, /historical|deploying/i);
+  }
+  await checkUnresolved("Loading…");
+
+  // Hold the automatic retry so recovery cannot hide a false label after the 503.
+  const retry = await holdRequests(t, page, recordUrl, { method: "GET", once: true });
+  const failed = page.waitForResponse(recordUrl);
+  firstRead.release();
+  assert.equal((await failed).status(), 503);
+  await retry.requested;
+  await checkUnresolved("Unavailable");
+
+  const recovered = page.waitForResponse(recordUrl);
+  retry.release();
+  assert.equal((await recovered).status(), 200);
+  await summary.getByText("v2 · Queued", { exact: true }).waitFor();
+  await page
+    .getByText("Deploying version · read-only admitted snapshot.", { exact: true })
+    .waitFor();
+});
 
 // Every text the version notice shows, in order, from now on.
 const watchNotice = (page: Page) =>
@@ -629,7 +686,7 @@ const watchNotice = (page: Page) =>
     });
   });
 
-test("A version that is deploying is labelled Deploying, not Historical, until it becomes current", async (t) => {
+test("A completed deployment waits for the Agent read before labelling the version Current", async (t) => {
   const { DEPLOYMENT_POLL_MS } = await importConsoleModule("agents/deployment-evidence.mjs");
   const { fixture, namespace, agent, current, next, page, record, summary } =
     await deployingVersion(t, "Deploying label");
@@ -643,12 +700,24 @@ test("A version that is deploying is labelled Deploying, not Historical, until i
   await page.goBack();
   await page.getByText(/^Deploying version · read-only admitted snapshot/).waitFor();
 
-  // Completion makes v2 current, and the notice goes from Deploying to Current with no
-  // Historical in between.
+  // The record completes before the Agent read tells us v2 is current.
+  const selection = await holdRequests(
+    t,
+    page,
+    `${fixture.origin}/namespaces/${namespace.id}/agents/${agent.id}`,
+    { method: "GET", once: true },
+  );
   await watchNotice(page);
   await fixture.activateRevision(namespace.id, agent.id, next.id, current.id);
   record.status = "succeeded";
   await page.clock.runFor(DEPLOYMENT_POLL_MS);
+  await selection.requested;
+  await summary.getByText("v2 · Completed", { exact: true }).waitFor();
+  assert.equal(
+    await page.locator(".version-selection-notice").innerText(),
+    "Read-only admitted snapshot.",
+  );
+  selection.release();
   await page.getByText(/^Current version · read-only admitted snapshot/).waitFor();
   await summary.locator("strong").filter({ hasText: /^v2$/ }).waitFor();
   assert.equal(await page.getByText(/^Deploying version/).count(), 0);
@@ -712,6 +781,164 @@ for (const [from, to] of [
   });
 }
 
+test("Open Agent UI recovers when the selected version finishes activation", async (t) => {
+  const { DEPLOYMENT_POLL_MS } = await importConsoleModule("agents/deployment-evidence.mjs");
+  const access = { routePublished: true, successorSelected: false };
+  const { fixture, namespace, agent, current, next, page, record, summary } =
+    await deployingVersion(t, "Browser route activation", {
+      beforeLogin: (page, { namespace, agent, current, next }) =>
+        page.route(`**/namespaces/${namespace.id}/agents/${agent.id}/native-admin`, (route) => {
+          if (!access.routePublished) {
+            return route.fulfill(UNAVAILABLE);
+          }
+          const host = `${agent.id}.agents.example.test`;
+          return route.fulfill({
+            json: {
+              data: {
+                status: "available",
+                mode: "admin",
+                host,
+                origin: `https://${host}`,
+                activeRevisionId: access.successorSelected ? next.id : current.id,
+                url: `https://${host}/`,
+              },
+              meta: { requestId: "req_test_native_activation" },
+            },
+          });
+        }),
+    });
+  const launch = page.getByRole("link", { name: "Open Agent UI", exact: true });
+  await launch.waitFor();
+  await showDeploymentTab(page);
+
+  // The worker can select v2 while its browser route is unpublished and deployment is running.
+  access.routePublished = false;
+  access.successorSelected = true;
+  await fixture.activateRevision(namespace.id, agent.id, next.id, current.id);
+  await page.getByRole("button", { name: "Refresh deployment", exact: true }).click();
+  await page
+    .getByText("Service unavailable. The read could not be completed. Try again.")
+    .waitFor();
+  await summary.getByText("v2 · In progress", { exact: true }).waitFor();
+  assert.match(await summary.innerText(), /Selected for service\s+v2/);
+  assert.equal(await launch.count(), 0);
+  assert.equal(
+    await page
+      .getByRole("button", { name: "Open Agent UI", exact: true })
+      .getAttribute("aria-disabled"),
+    "true",
+  );
+
+  // Completion changes the deployment outcome while the selected version stays v2.
+  access.routePublished = true;
+  record.status = "succeeded";
+  await page.clock.runFor(DEPLOYMENT_POLL_MS);
+  await summary.getByText("v2 · Completed", { exact: true }).waitFor();
+  await launch.waitFor({ timeout: 3000 });
+  assert.equal(await launch.getAttribute("href"), `https://${agent.id}.agents.example.test/`);
+});
+
+test("Open Agent UI recovers when canceling repository edits supersedes the deployment's Agent read", async (t) => {
+  const { DEPLOYMENT_POLL_MS } = await importConsoleModule("agents/deployment-evidence.mjs");
+  const { fixture, namespace, modelSource, grantModelAccess } =
+    await createConsoleRepositoryLaunchFixture(t);
+  const agent = await fixture.createAgent(
+    namespace.id,
+    "Browser route after Cancel",
+    createHarnessConfiguration("codex", "gpt-5.1"),
+    {
+      executionMode: "dedicated",
+      harnessAuth: { method: "credential_source", sourceId: modelSource.id },
+    },
+  );
+  await grantModelAccess(agent);
+  const agentPath = `/namespaces/${namespace.id}/agents/${agent.id}`;
+  const provisioned = await fixture.request("POST", `${agentPath}/runtime-credentials`, {
+    headers: { origin: fixture.origin },
+    body: {},
+  });
+  assert.equal(provisioned.status, 200, JSON.stringify(provisioned.body));
+  // Selection is already saved. The deployment only finishes once Compute publishes the route.
+  const { revision } = await fixture.seedActiveAgentRevision(namespace.id, agent.id);
+  await fixture.updateAgent(namespace.id, agent.id, {
+    configurationId: agent.configurationId,
+    repositoryAccess: {
+      defaultProfile: "git-full",
+      repositories: [{ repositoryRef: "application" }],
+    },
+  });
+  const { page } = await newPage(t, fixture, { browser });
+  const agentUrl = new URL(agentPath, fixture.origin).href;
+  const host = `${agent.id}.agents.example.test`;
+  let complete = false;
+  await page.route(deploymentRecordUrl(fixture, namespace.id, agent.id, revision.id), (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          deploymentId: revision.id,
+          namespaceId: namespace.id,
+          agentId: agent.id,
+          status: complete ? "succeeded" : "running",
+          cleanup: null,
+          error: null,
+          warnings: [],
+          progress: null,
+        },
+        meta: { requestId: "req_test_native_activation" },
+      },
+    }),
+  );
+  await page.route(`${agentUrl}/native-admin`, (route) =>
+    complete
+      ? route.fulfill({
+          json: {
+            data: {
+              status: "available",
+              mode: "admin",
+              host,
+              origin: `https://${host}`,
+              activeRevisionId: revision.id,
+              url: `https://${host}/`,
+            },
+            meta: { requestId: "req_test_native_activation" },
+          },
+        })
+      : route.fulfill(UNAVAILABLE),
+  );
+  await page.clock.install({ time: new Date("2026-10-20T12:00:00Z") });
+  const url = detailUrl(fixture, namespace.id, agent.id, "draft", "repositories");
+  await login(page, fixture, url);
+  const summary = page.getByRole("region", { name: "Agent state at a glance" });
+  const unavailable = page.getByRole("button", { name: "Open Agent UI", exact: true });
+  await unavailable.waitFor();
+  await summary.getByText("v1 · In progress", { exact: true }).waitFor();
+  const savedAccess = page.getByText("Contributor · Agent default", { exact: true });
+  await savedAccess.waitFor();
+  await page.locator("#repository-default-git-read").check();
+  await page.getByText("Read-only · Agent default", { exact: true }).waitFor();
+
+  // Let Cancel refresh the draft and apply the newer Agent response before the poll can
+  // reconcile its older overview. Both Agent responses select v1.
+  const overview = await holdRequests(t, page, agentUrl, {
+    method: "GET",
+    once: true,
+    afterServer: true,
+  });
+  complete = true;
+  await page.clock.runFor(DEPLOYMENT_POLL_MS);
+  await overview.requested;
+  await summary.getByText("v1 · Completed", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await savedAccess.waitFor();
+  assert.equal(await unavailable.getAttribute("aria-disabled"), "true");
+
+  overview.release();
+  const launch = page.getByRole("link", { name: "Open Agent UI", exact: true });
+  await launch.waitFor({ timeout: 3000 });
+  assert.equal(await launch.getAttribute("href"), `https://${host}/`);
+  assert.equal(page.url(), url.href);
+});
+
 // A Configuration tab parked while the deployment fails shows Failed when it comes back: a failed
 // version that never became current is not history (finding 2403).
 test("A deploying version's parked Configuration tab says Failed once the deployment fails", async (t) => {
@@ -752,6 +979,10 @@ test("A completed deployment whose Agent reread fails is labelled Deployed, not 
   const { DEPLOYMENT_POLL_MS } = await importConsoleModule("agents/deployment-evidence.mjs");
   const { fixture, namespace, agent, current, next, page, record, summary } =
     await deployingVersion(t, "Deployed label");
+  const chooser = page.getByRole("combobox", { name: "Viewing version" });
+  const jump = page.getByRole("button", { name: "View current version", exact: true });
+  const initialUrl = page.url();
+  await jump.focus();
   await watchNotice(page);
   await fixture.activateRevision(namespace.id, agent.id, next.id, current.id);
   record.status = "succeeded";
@@ -767,6 +998,48 @@ test("A completed deployment whose Agent reread fails is labelled Deployed, not 
     .waitFor();
   const labels = await noticeLabels(page);
   assert.equal(labels.includes("Historical version"), false, labels.join(" → "));
+  assert.match(await summary.innerText(), /Last known selection\s+v1/);
+  assert.equal(
+    await chooser.getByRole("option", { name: "v1 · Last known selection", exact: true }).count(),
+    1,
+  );
+  assert.equal(
+    await page
+      .getByText("The last known selection was v1. Browsing does not deploy or roll back.", {
+        exact: true,
+      })
+      .isVisible(),
+    true,
+  );
+  const lastKnown = page.getByRole("button", { name: "View last known selection", exact: true });
+  assert.equal(
+    await lastKnown.evaluate((node) => node === globalThis.document.activeElement),
+    true,
+  );
+  assert.equal(await chooser.inputValue(), next.id);
+  assert.equal(page.url(), initialUrl);
+
+  record.agentFail = false;
+  await showDeploymentTab(page);
+  const deploymentUrl = page.url();
+  await page.getByRole("button", { name: "Refresh deployment", exact: true }).click();
+  await summary.getByText("Selected for service", { exact: true }).waitFor();
+  assert.equal(page.url(), deploymentUrl);
+  await page.getByRole("tab", { name: "Configuration", exact: true }).click();
+  await page.getByText("Current version · read-only admitted snapshot.", { exact: true }).waitFor();
+  assert.match(await summary.innerText(), /Selected for service\s+v2/);
+  assert.equal(
+    await chooser.getByRole("option", { name: "v2 · Selected for service", exact: true }).count(),
+    1,
+  );
+  assert.equal(await lastKnown.count(), 0);
+  assert.equal(await chooser.inputValue(), next.id);
+  // Following the tabs builds the same URL with namespace after revision and tab.
+  const returned = new URL(page.url());
+  const initial = new URL(initialUrl);
+  returned.searchParams.sort();
+  initial.searchParams.sort();
+  assert.equal(returned.href, initial.href);
 });
 
 for (const [status, label] of [
@@ -839,6 +1112,29 @@ test("A rate-limited status read keeps a deploying version polling", async (t) =
   await summary.getByText("v2 · In progress", { exact: true }).waitFor();
 });
 
+test("Configuration updates when a manual refresh completes after returning to the tab", async (t) => {
+  const { fixture, namespace, agent, page, record, summary } = await deployingVersion(
+    t,
+    "Return during refresh",
+  );
+  await page.clock.pauseAt(new Date((await page.evaluate(() => Date.now())) + 1000));
+  await showDeploymentTab(page);
+  const agentUrl = `${fixture.origin}/namespaces/${namespace.id}/agents/${agent.id}`;
+  const held = await holdRequests(t, page, agentUrl, { once: true, method: "GET" });
+  record.status = "succeeded";
+  await page.getByRole("button", { name: "Refresh deployment" }).click();
+  await held.requested;
+  await page.getByRole("tab", { name: "Configuration", exact: true }).click();
+  await page.getByText(/^Deploying version ·/).waitFor();
+  const reread = page.waitForResponse(agentUrl);
+  held.release();
+  const response = await reread;
+  assert.equal(response.status(), 200);
+  await summary.getByText("v2 · Completed", { exact: true }).waitFor();
+  assert.equal(await summary.getByText("v1", { exact: true }).count(), 1);
+  assert.match(await page.locator(".version-selection-notice").innerText(), /^Historical version/);
+});
+
 // A completed record is not by itself a failed reread: the newest version whose record reads
 // completed while the Agent still names v1 current (activation not yet seen, or a stopped Agent
 // with no current version) stays Historical, not "Deployed" (internal review of finding 2085).
@@ -853,6 +1149,72 @@ test("A completed record with no failed Agent reread leaves the newest version H
   await page.getByText(/^Historical version · read-only admitted snapshot/).waitFor();
   assert.equal(await page.getByText(/^Deployed version/).count(), 0);
 });
+
+for (const refresh of ["manual refresh", "automatic poll"]) {
+  test(`Completion during ${refresh} does not mistake a hidden predecessor for a newer version`, async (t) => {
+    const { fixture, namespace, agent, current, next, page, record, summary } =
+      await deployingVersion(t, "Hidden predecessor", { hideCurrent: true });
+    await page.clock.pauseAt(new Date((await page.evaluate(() => Date.now())) + 1000));
+    await summary.getByText("A version you cannot read", { exact: true }).waitFor();
+    const agentUrl = `${fixture.origin}/namespaces/${namespace.id}/agents/${agent.id}`;
+    const complete = async () => {
+      await fixture.activateRevision(namespace.id, agent.id, next.id, current.id);
+      record.status = "succeeded";
+    };
+    const falseOrder = /newer version|is older/i;
+    if (refresh === "manual refresh") {
+      await showDeploymentTab(page);
+      const recordUrl = deploymentRecordUrl(fixture, namespace.id, agent.id, next.id);
+      const gate = Promise.withResolvers<void>();
+      t.after(() => gate.resolve());
+      await page.route(recordUrl, async (route) => {
+        await gate.promise;
+        await route.fallback();
+      });
+      // If Refresh reads the Agent concurrently, let it see v1 before v2 completes.
+      const reads: Request[] = [];
+      page.on("request", (request) => {
+        if (request.url() === agentUrl) {
+          reads.push(request);
+        }
+      });
+      const pending = page.waitForRequest(recordUrl);
+      await page.getByRole("button", { name: "Refresh deployment" }).click();
+      await pending;
+      await page.getByRole("tab", { name: "Configuration", exact: true }).click();
+      for (const read of reads) {
+        const response = await read.response();
+        assert.ok(response);
+        assert.equal(response.status(), 200);
+        assert.equal((await response.json()).data.activeRevisionId, current.id);
+      }
+      await complete();
+      gate.resolve();
+      // Wait for either displayed outcome so stale selection fails here, not on a timeout.
+      await summary.getByText(/^(v2 · Completed|Newer version hidden)$/).waitFor();
+      assert.doesNotMatch(await summary.innerText(), falseOrder);
+      assert.equal(reads.length, 1);
+    } else {
+      const { DEPLOYMENT_POLL_MS } = await importConsoleModule("agents/deployment-evidence.mjs");
+      await complete();
+      const selection = await holdRequests(t, page, agentUrl, { method: "GET", once: true });
+      await page.clock.runFor(DEPLOYMENT_POLL_MS);
+      await selection.requested;
+      // Success alone cannot order v2 against the last known, unreadable selection.
+      assert.doesNotMatch(await summary.innerText(), falseOrder);
+      assert.equal(
+        await page.locator(".version-selection-notice").innerText(),
+        "Read-only admitted snapshot.",
+      );
+      selection.release();
+    }
+    await summary.locator("strong").filter({ hasText: /^v2$/ }).waitFor();
+    assert.match(await page.locator(".version-selection-notice").innerText(), /^Current version/);
+    await summary.getByText("v2 · Completed", { exact: true }).waitFor();
+    assert.doesNotMatch(await summary.innerText(), falseOrder);
+    assert.equal(record.recordReads, 2);
+  });
+}
 
 // v3 is current but this reader cannot read it, so completed v2 is the newest version listed and
 // already known to be older than the current one. A failed Agent reread on Refresh deployment
@@ -915,11 +1277,15 @@ test("A failed reread leaves the newest readable version Historical under a hidd
 // could not reread the Agent: a Refresh deployment that reads the failure while its Agent read
 // fails keeps the details open on that warning, without the reader opening them.
 test("A failure read by a refresh that cannot reread the Agent keeps its warning in view", async (t) => {
-  const { page, record } = await deployingVersion(t, "Failed refresh");
+  const { fixture, namespace, agent, next, current, page, record, summary } =
+    await deployingVersion(t, "Failed refresh");
+  // Activation can select v2 before its gateway fails to start.
+  await fixture.activateRevision(namespace.id, agent.id, next.id, current.id);
   record.status = "failed";
   record.agentFail = true;
   await showDeploymentTab(page);
-  await page.getByRole("button", { name: "Refresh deployment" }).click();
+  const refresh = page.getByRole("button", { name: "Refresh deployment", exact: true });
+  await refresh.click();
   const recovery = page.getByRole("region", { name: "Deployment needs attention" });
   await recovery.waitFor();
   const warning = page.getByText(`${OVERVIEW_REFRESH_FAILED} ${READ_OUTAGE_REASON}`);
@@ -929,6 +1295,28 @@ test("A failure read by a refresh that cannot reread the Agent keeps its warning
   const detailsOpen: unknown = await deploymentDetailsOpen(page);
   assert.equal(detailsOpen, true);
   assert.equal(await warning.evaluate((node) => node.checkVisibility()), true);
+
+  // A successful retry reveals the selected v2 and the risk to its runtime.
+  record.agentFail = false;
+  await refresh.click();
+  await warning.waitFor({ state: "detached" });
+  assert.match(await summary.innerText(), /Selected for service\s+v2/);
+  const currentImpact =
+    /v2 is still selected, but its runtime replaced the previous version before deployment finished\./;
+  assert.match(await recovery.innerText(), currentImpact);
+
+  record.agentFail = true;
+  await refresh.click();
+  await warning.waitFor({ state: "attached" });
+  const staleImpact =
+    /v2 was the last known selection\. Its runtime replaced the previous version before deployment finished\./;
+  assert.match(await recovery.innerText(), staleImpact);
+  assert.doesNotMatch(await recovery.innerText(), /is still selected/);
+
+  await page.getByRole("tab", { name: "Logs", exact: true }).click();
+  const logsFailure = page.locator(".log-deployment-failure");
+  await logsFailure.getByText(staleImpact).waitFor();
+  assert.doesNotMatch(await logsFailure.innerText(), /is still selected/);
 });
 
 // Nor does the card carry a failure's startup warnings: a failure read with warnings keeps the
@@ -959,7 +1347,12 @@ test("A refused status read ends the wait and the Deploying label", async (t) =>
   await summary.getByText("v2 · Unavailable", { exact: true }).waitFor();
   assert.equal(await summary.getByText("Update delayed.", { exact: true }).count(), 0);
   assert.equal(await summary.getByText("v2 · In progress", { exact: true }).count(), 0);
-  await page.getByText(/^Historical version · read-only admitted snapshot/).waitFor();
+  // Refusal ends polling and clears Deploying. It does not establish that the version is older.
+  assert.equal(
+    await page.locator(".version-selection-notice").innerText(),
+    "Read-only admitted snapshot.",
+  );
+  assert.equal(await page.getByText(/^Deploying version ·/).count(), 0);
   const refused = record.recordReads;
   record.fail = false;
   await page.clock.runFor(DEPLOYMENT_POLL_MS * 3);

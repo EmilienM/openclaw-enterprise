@@ -3,6 +3,15 @@ import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+
+import {
+  imagePublishWorkflow,
+  readStandalonePublicationWorkflow,
+  releaseWorkflow,
+} from "./container-release/admission.ts";
+import { verifyProducer as verifyReleasePreparation } from "./release-oce.ts";
+import { patchSelection } from "./release-selection.ts";
+import { verifyPatchSource } from "./release-patch.ts";
 import {
   github,
   githubPages,
@@ -11,6 +20,7 @@ import {
   repository,
   skopeo,
   skopeoLogin,
+  validateContext,
   validatePreparedImage,
   verifyCi,
   verifyEnvironment,
@@ -22,13 +32,13 @@ const promoteWorkflow = ".github/workflows/container-promote.yml";
 
 type ReceiptImage = {
   image: string;
-  ciRunId: string;
-  ciAttempt: string;
   destination: unknown;
   platformDigests?: unknown;
   digest: string;
   tag: string;
 };
+
+type StandaloneReceiptImage = ReceiptImage & { ciRunId: string; ciAttempt: string };
 
 function property<K extends PropertyKey>(value: unknown, key: K): unknown {
   return (value as { [P in K]: unknown })[key];
@@ -38,27 +48,57 @@ function optionalProperty<K extends PropertyKey>(value: unknown, key: K): unknow
   return (value as { [P in K]: unknown } | null | undefined)?.[key];
 }
 
-export function validatePublicationRun(run: unknown, workflow: unknown, env: NodeJS.ProcessEnv) {
+export function validatePublicationRun(
+  run: unknown,
+  workflow: unknown,
+  env: NodeJS.ProcessEnv,
+  expectedPath:
+    typeof publishWorkflow | typeof imagePublishWorkflow | typeof releaseWorkflow = publishWorkflow,
+  workflowSha = env.SOURCE_SHA,
+) {
   assert.match(env.PUBLICATION_RUN_ID ?? "", /^[1-9][0-9]*$/);
   assert.match(env.PUBLICATION_ATTEMPT ?? "", /^[1-9][0-9]*$/);
   assert.equal(String(property(run, "id")), env.PUBLICATION_RUN_ID);
   assert.equal(String(property(run, "run_attempt")), env.PUBLICATION_ATTEMPT);
-  assert.equal(property(workflow, "path"), publishWorkflow);
+  assert.equal(property(workflow, "path"), expectedPath);
   assert.equal(property(workflow, "state"), "active");
   assert.equal(property(run, "workflow_id"), property(workflow, "id"));
-  assert.equal(property(run, "path"), publishWorkflow);
+  assert.equal(property(run, "path"), expectedPath);
   assert.equal(optionalProperty(property(run, "repository"), "full_name"), repository);
   assert.equal(optionalProperty(property(run, "head_repository"), "full_name"), repository);
   assert.equal(property(run, "head_branch"), "main");
-  assert.equal(property(run, "head_sha"), env.SOURCE_SHA);
+  assert.equal(property(run, "head_sha"), workflowSha);
   assert.equal(property(run, "event"), "workflow_dispatch");
   assert.equal(property(run, "status"), "completed");
   assert.equal(property(run, "conclusion"), "success");
 }
 
-export function validateReceipt(
+export function requireImagePublicationJob(
+  jobs: unknown[],
+  workflow: typeof publishWorkflow | typeof imagePublishWorkflow,
+  workflowSha: string | undefined,
+) {
+  const name = "Publish exact OCI digests to public GHCR";
+  const matches = jobs.filter((job) => {
+    const actual = property(job, "name");
+    // Enterprise Containers called the writer directly before it used the shared workflow.
+    return actual === name || (workflow === publishWorkflow && actual === `${name} / ${name}`);
+  });
+  assert.equal(matches.length, 1, "Require the exact image publication job.");
+  assert.equal(property(matches[0], "head_sha"), workflowSha);
+  assert.equal(property(matches[0], "status"), "completed");
+  assert.equal(
+    property(matches[0], "conclusion"),
+    "success",
+    "The image publication job must succeed.",
+  );
+}
+
+function validateImageReceipt(
   receipt: unknown,
   env: NodeJS.ProcessEnv,
+  workflowSha: string | undefined,
+  unified: boolean,
 ): asserts receipt is [ReceiptImage, ReceiptImage] {
   assert.ok(Array.isArray(receipt));
   const images: unknown[] = receipt;
@@ -66,8 +106,15 @@ export function validateReceipt(
     images.map((image) => property(image, "image")),
     ["controller", "runtime"],
   );
-  assert.match((property(images[0], "ciRunId") ?? "") as string, /^[1-9][0-9]*$/);
-  assert.match((property(images[0], "ciAttempt") ?? "") as string, /^[1-9][0-9]*$/);
+  const ciRunId = property(images[0], "ciRunId");
+  const ciAttempt = property(images[0], "ciAttempt");
+  if (!unified) {
+    assert.match((ciRunId ?? "") as string, /^[1-9][0-9]*$/);
+    assert.match((ciAttempt ?? "") as string, /^[1-9][0-9]*$/);
+  } else {
+    assert.equal(ciRunId, undefined);
+    assert.equal(ciAttempt, undefined);
+  }
   assert.match(
     env.NODE_BASE_IMAGE ?? "",
     /^docker\.io\/library\/node:24[.-][a-z0-9.-]+@sha256:[a-f0-9]{64}$/,
@@ -75,17 +122,26 @@ export function validateReceipt(
   for (const image of images) {
     validatePreparedImage(image, {
       sourceSha: env.SOURCE_SHA,
-      workflowSha: env.SOURCE_SHA,
+      workflowSha,
       runId: env.PUBLICATION_RUN_ID,
       attempt: env.PUBLICATION_ATTEMPT,
-      ciRunId: property(images[0], "ciRunId"),
-      ciAttempt: property(images[0], "ciAttempt"),
+      ciRunId,
+      ciAttempt,
       nodeBaseImage: env.NODE_BASE_IMAGE,
       image: property(image, "image"),
     });
     assert.equal(property(image, "tag"), `sha-${env.SOURCE_SHA}`);
   }
   assert.notEqual(property(images[0], "destination"), property(images[1], "destination"));
+}
+
+// Staging and runtime projection consume standalone publications with exact push CI.
+export function validateReceipt(
+  receipt: unknown,
+  env: NodeJS.ProcessEnv,
+  workflowSha = env.SOURCE_SHA,
+): asserts receipt is [StandaloneReceiptImage, StandaloneReceiptImage] {
+  validateImageReceipt(receipt, env, workflowSha, false);
 }
 
 export function hubRepositoryPath(image: string | undefined) {
@@ -111,24 +167,54 @@ export function validateHubRepository(repo: unknown, image: string | undefined) 
 }
 
 async function verifyProducer(env: NodeJS.ProcessEnv) {
-  await verifyMainSource(env, promoteWorkflow);
-  const comparison: unknown = await github(
-    `repos/${repository}/compare/${env.SOURCE_SHA}...${env.GITHUB_WORKFLOW_SHA}`,
+  const publicationId = env.PUBLICATION_RUN_ID;
+  assert.ok(publicationId && /^[1-9][0-9]*$/.test(publicationId));
+  assert.match(env.SOURCE_SHA ?? "", /^[a-f0-9]{40}$/);
+  const runPath = `repos/${repository}/actions/runs/${publicationId}`;
+  const run = await github(runPath);
+  const unified = property(run, "path") === releaseWorkflow;
+  const headSha = property(run, "head_sha");
+  assert.ok(typeof headSha === "string" && /^[a-f0-9]{40}$/.test(headSha));
+  let jobs: unknown[] = [];
+  if (unified) {
+    assert.equal(env.PUBLICATION_ATTEMPT, "1");
+    const workflow = await github(`repos/${repository}/actions/workflows/release-oce.yml`);
+    validatePublicationRun(run, workflow, env, releaseWorkflow, headSha);
+    jobs = await githubPages(`${runPath}/attempts/${env.PUBLICATION_ATTEMPT}/jobs`, "jobs");
+    requireSuccessfulJob(jobs, "Publish / Aliases / aliases", headSha);
+  } else {
+    const { path, definition } = await readStandalonePublicationWorkflow(run, env.SOURCE_SHA);
+    validatePublicationRun(run, definition, env, path, headSha);
+  }
+  // The release branch can be gone by promotion time. Its pinned commit must be
+  // the exact version bump on the base recorded by the successful full release.
+  const patch = unified ? patchSelection(jobs, headSha, env.SOURCE_SHA) : undefined;
+  if (patch) {
+    assert.equal(patch.imagesOnly, false, "Image-only releases cannot be promoted.");
+    requireSuccessfulJob(jobs, "Approve release", headSha);
+    requireSuccessfulJob(jobs, "Verify approval", headSha);
+    validateContext(env, await github(`repos/${repository}`), promoteWorkflow);
+    verifyPatchSource({ ...env, RELEASE_PATCH_BASE: patch.base });
+  } else {
+    await verifyMainSource(env, promoteWorkflow);
+    if (unified && headSha !== env.SOURCE_SHA) {
+      const history = await github(`repos/${repository}/compare/${env.SOURCE_SHA}...${headSha}`);
+      assert.equal(
+        property(history, "status"),
+        "ahead",
+        "Source must precede the release workflow.",
+      );
+    }
+  }
+  const comparison = await github(
+    `repos/${repository}/compare/${patch?.base ?? env.SOURCE_SHA}...${env.GITHUB_WORKFLOW_SHA}`,
   );
   assert.ok(
     property(comparison, "status") === "ahead" || property(comparison, "status") === "identical",
+    "Publication base must precede or match the promotion workflow.",
   );
   await verifyEnvironment();
-  assert.match(env.PUBLICATION_RUN_ID ?? "", /^[1-9][0-9]*$/);
-  const run: unknown = await github(`repos/${repository}/actions/runs/${env.PUBLICATION_RUN_ID}`);
-  const workflow: unknown = await github(
-    `repos/${repository}/actions/workflows/container-publish.yml`,
-  );
-  validatePublicationRun(run, workflow, env);
-  const artifacts: unknown[] = await githubPages(
-    `repos/${repository}/actions/runs/${env.PUBLICATION_RUN_ID}/artifacts`,
-    "artifacts",
-  );
+  const artifacts = await githubPages(`${runPath}/artifacts`, "artifacts");
   const matches = artifacts.filter(
     (artifact) =>
       property(artifact, "name") ===
@@ -141,8 +227,18 @@ async function verifyProducer(env: NodeJS.ProcessEnv) {
     String(optionalProperty(property(artifact, "workflow_run"), "id")),
     env.PUBLICATION_RUN_ID,
   );
-  assert.equal(optionalProperty(property(artifact, "workflow_run"), "head_sha"), env.SOURCE_SHA);
-  return String(property(artifact, "id"));
+  assert.equal(optionalProperty(property(artifact, "workflow_run"), "head_sha"), headSha);
+  const id = property(artifact, "id");
+  assert.ok(typeof id === "number" && Number.isSafeInteger(id) && id > 0, "Invalid artifact ID.");
+  return { artifactId: String(Number(id)), headSha, unified, jobs, patch };
+}
+
+function requireSuccessfulJob(jobs: unknown[], name: string, headSha: string) {
+  const selected = jobs.filter((job) => property(job, "name") === name);
+  assert.equal(selected.length, 1, `Expected one Release OCE job: ${name}.`);
+  assert.equal(property(selected[0], "head_sha"), headSha);
+  assert.equal(property(selected[0], "status"), "completed");
+  assert.equal(property(selected[0], "conclusion"), "success");
 }
 
 async function hub(
@@ -189,17 +285,56 @@ async function verifyHub(
   return existing !== undefined;
 }
 
+async function verifyImages(receipt: unknown, env: NodeJS.ProcessEnv) {
+  const producer = await verifyProducer(env);
+  assert.equal(producer.artifactId, env.ARTIFACT_ID, "Publication artifact identity changed.");
+  if (producer.unified) {
+    assert.ok(Array.isArray(receipt) && receipt.length === 2);
+    const runId = property(receipt[0], "runId");
+    assert.ok(typeof runId === "string" && /^[1-9][0-9]*$/.test(runId));
+    if (producer.patch) {
+      assert.equal(
+        runId,
+        producer.patch.producer,
+        "The receipt must identify the approved patch run.",
+      );
+      for (const image of receipt) {
+        assert.equal(
+          property(image, "aliasTag"),
+          producer.patch.alias,
+          "The release alias changed.",
+        );
+      }
+    }
+    let workflowSha = producer.headSha;
+    if (runId === env.PUBLICATION_RUN_ID) {
+      requireSuccessfulJob(
+        producer.jobs,
+        "Full Integration / Full Integration Aggregate",
+        workflowSha,
+      );
+      requireSuccessfulJob(producer.jobs, "Record qualified release", workflowSha);
+    } else {
+      workflowSha = await verifyReleasePreparation({
+        ...env,
+        RECOVERY_RUN_ID: runId,
+        RELEASE_PATCH_BASE: producer.patch?.base,
+        IMAGE_TAG: producer.patch?.alias,
+        IMAGES_ONLY: "false",
+      });
+    }
+    validateImageReceipt(receipt, { ...env, PUBLICATION_RUN_ID: runId }, workflowSha, true);
+    return receipt;
+  }
+  validateReceipt(receipt, env, producer.headSha);
+  await verifyCi({ ...env, CI_RUN_ID: receipt[0].ciRunId, CI_ATTEMPT: receipt[0].ciAttempt });
+  return receipt;
+}
+
 async function promote(path: string | undefined, env: NodeJS.ProcessEnv) {
-  assert.equal(
-    await verifyProducer(env),
-    env.ARTIFACT_ID,
-    "Publication artifact identity changed.",
-  );
   const receipt: unknown = JSON.parse(await readFile(path as string, "utf8"));
-  validateReceipt(receipt, env);
-  const ci = { ...env, CI_RUN_ID: receipt[0].ciRunId, CI_ATTEMPT: receipt[0].ciAttempt };
-  await verifyCi(ci);
-  const targets = receipt.map((image) => ({
+  const images = await verifyImages(receipt, env);
+  const targets = images.map((image) => ({
     ...image,
     hubImage: env[`DOCKERHUB_${image.image.toUpperCase()}_IMAGE`],
   }));
@@ -219,8 +354,7 @@ async function promote(path: string | undefined, env: NodeJS.ProcessEnv) {
     skopeoLogin("ghcr.io", authfile, env.GITHUB_ACTOR, env.GH_TOKEN);
     skopeoLogin("docker.io", authfile, env.DOCKERHUB_USERNAME, env.DOCKERHUB_TOKEN);
     for (const image of targets) {
-      assert.equal(await verifyProducer(env), env.ARTIFACT_ID);
-      await verifyCi(ci);
+      await verifyImages(receipt, env);
       await verifyGhcr(image.destination, image.digest, image.tag);
       assert.equal(
         inspectDigest(`docker://${image.destination}:${image.tag}`, authfile),
@@ -260,7 +394,7 @@ async function main() {
   if (command === "validate") {
     await appendFile(
       process.env.GITHUB_OUTPUT as string,
-      `artifact_id=${await verifyProducer(process.env)}\n`,
+      `artifact_id=${(await verifyProducer(process.env)).artifactId}\n`,
     );
   } else if (command === "promote") {
     await promote(path, process.env);

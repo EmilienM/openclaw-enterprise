@@ -58,6 +58,27 @@ assert_ok "OPENAI_CODEX_VERSION is set" test -n "$CODEX_VERSION"
 assert_ok "codex --version matches OPENAI_CODEX_VERSION" \
     grep -qxF "codex-cli ${CODEX_VERSION}" <<< "$CODEX_OUTPUT"
 assert_ok "Codex plugin is bundled" podman run --rm "$IMAGE" test -f /app/dist/extensions/codex/openclaw.plugin.json
+assert_ok "Diagnostics OpenTelemetry plugin is bundled" podman run --rm "$IMAGE" test -f /app/dist/extensions/diagnostics-otel/openclaw.plugin.json
+# The Konflux assembly bundles this plugin (OPENCLAW_PLUGINS build argument);
+# the CI lane's startup test no longer covers it, because that lane builds the
+# unpatched upstream recipe. Prove the entry point and dependencies here.
+assert_ok "Diagnostics OpenTelemetry plugin entry point and dependencies resolve" podman run --rm "$IMAGE" node -e '
+  const fs = require("node:fs");
+  const root = "/app/dist/extensions/diagnostics-otel";
+  fs.statSync(`${root}/index.js`);
+  const manifest = JSON.parse(fs.readFileSync(`${root}/package.json`, "utf8"));
+  for (const name of Object.keys(manifest.dependencies ?? {})) {
+    require.resolve(name, { paths: [root] });
+  }
+'
+assert_ok "OpenClaw discovers the bundled diagnostics-otel plugin" podman run --rm "$IMAGE" node -e '
+  const output = require("node:child_process").execFileSync(
+    process.execPath, ["/app/openclaw.mjs", "plugins", "list", "--json"], { encoding: "utf8" });
+  const parsed = JSON.parse(output);
+  const plugin = parsed.plugins.find((entry) => entry.id === "diagnostics-otel");
+  if (plugin?.origin !== "bundled" || plugin?.source !== "/app/node_modules/openclaw/dist/extensions/diagnostics-otel/index.js") process.exit(1);
+  if (parsed.diagnostics.some((entry) => entry.pluginId === "diagnostics-otel" && (entry.level === "warn" || entry.level === "error"))) process.exit(1);
+'
 assert_ok "Slack plugin is bundled" podman run --rm "$IMAGE" test -f /app/dist/extensions/slack/openclaw.plugin.json
 assert_ok "ws resolves from /app" podman run --rm "$IMAGE" \
     node -e 'if (typeof require("ws") !== "function") process.exit(1)'
@@ -70,6 +91,12 @@ assert_ok "windows-security-helper.exe ships next to the sealed dist" run_in "$I
 assert_ok "/app/skills is a real directory" podman run --rm "$IMAGE" \
     bash -c 'test -d /app/skills && test ! -L /app/skills'
 assert_ok "/app/plugin-skills/slack exists" podman run --rm "$IMAGE" test -d /app/plugin-skills/slack
+assert_ok "OpenShell bootstrap is read-only" run_in "$IMAGE" \
+    bash -c 'test "$(stat -c %a /opt/oce/runtime/openshell-bootstrap.cjs)" = 444'
+assert_ok "/opt/oce/managed is root-owned and sticky" run_in "$IMAGE" \
+    bash -c 'test "$(stat -c %U:%G:%a /opt/oce/managed)" = root:root:1777'
+assert_ok "Codex GitHub REST skill is installed" run_in "$IMAGE" \
+    test -f /usr/local/lib/oce/skills/github-repository-rest/SKILL.md
 assert_ok "provenance matches the OpenClaw label" podman run --rm "$IMAGE" node -e \
     'const p = require("/opt/oce/runtime/provenance.json"); process.exit(p.commit === process.argv[1] ? 0 : 1)' "$OPENCLAW_COMMIT"
 assert_ok "download clients are curl and node, without apt" podman run --rm "$IMAGE" node -e \
@@ -86,8 +113,6 @@ const release = require(`${root}/release.json`);
 const reported = require("node:child_process").execFileSync(`${root}/bin/${release.executable}`, ["--version"], { encoding: "utf8" });
 process.exit(reported.split(/\s/, 1)[0] === `v${release.version}` ? 0 : 1);
 '
-assert_ok "repository-credentials client is installed" podman run --rm "$IMAGE" \
-    test -x /opt/oce/repository-credentials/bin/gh
 assert_ok "repository-credentials oce-github is installed" podman run --rm "$IMAGE" \
     test -x /opt/oce/repository-credentials/bin/oce-github
 

@@ -1,5 +1,10 @@
-import type { CredentialSourceAttachment } from "../credential-gateway/index.ts";
-import type { EgressInstallation, ProxyWiring } from "../credential-proxy/index.ts";
+import type { SandboxDeploymentNetworkGrant } from "../../sandbox-deployment-network.ts";
+import type { RepositoryNetworkPolicy } from "../../repository-network-policy.ts";
+import type {
+  CredentialDeploymentTarget,
+  CredentialProjection,
+} from "../../credential-deployment.ts";
+import type { CredentialDeploymentContext } from "../credential-proxy/index.ts";
 import type { RepositoryWorkerRestartDisposition } from "../compute/index.ts";
 import type { Driver } from "../index.ts";
 import type {
@@ -15,7 +20,7 @@ import type {
 import type { RepositoryExecutionIdentity } from "../repo/index.ts";
 import type { SandboxLogChunk, SandboxLogContext, SandboxLogRequest } from "../../runtime-logs.ts";
 import type {
-  ProtectedCodexArtifactPolicyAdmission,
+  PublicOnlyAddition,
   SandboxNetworkGrant,
   SandboxPolicyObservation,
   SandboxPolicyRecommendations,
@@ -23,6 +28,34 @@ import type {
 } from "../../sandbox-policy.ts";
 
 export type KubernetesNamespacedResource = Readonly<Record<string, unknown>>;
+
+/** Codex account context and a placeholder for the Sandbox to resolve. */
+export interface ExternalChatgptAuth {
+  /** Placeholder only: copy unchanged for the paired Sandbox to resolve; never a real token. */
+  readonly accessTokenPlaceholder: string;
+  readonly accountId: string;
+  readonly planType: string;
+  readonly userId?: string;
+  /** Membership identity from the access token, distinct from the global user ID. */
+  readonly accountUserId?: string;
+  readonly email?: string;
+  readonly isFedramp?: boolean;
+}
+
+/** Credential attachment whose opaque grant reference the Sandbox consumes. */
+export interface CredentialSourceAttachment {
+  readonly sourceId: string;
+  readonly ref: string;
+  /** Non-secret limits of the attached OAuth provider for a Sandbox request guard. */
+  readonly requestScope?: {
+    readonly host: string;
+    readonly port: number;
+    readonly path: string;
+    readonly scopes: readonly string[];
+  };
+  /** External Codex authentication carries no refresh token into the workload. */
+  readonly externalChatgptAuth?: ExternalChatgptAuth;
+}
 
 export interface SandboxWorkspaceMount {
   readonly claimName: string;
@@ -60,13 +93,22 @@ export interface SandboxWorkloadIdentity {
   };
 }
 
-export interface HarnessWorkloadRequirements {
+/** Durable data intent, before a Compute or Sandbox implementation selects storage. */
+export interface HarnessRetainedDirectory {
+  readonly purpose: "workspace" | "generated-images" | "sessions" | "node-state";
+  readonly name: string;
+  readonly path: string;
+  /** The workload reads this directory through this variable, when present. */
+  readonly environment?: string;
+}
+
+export interface HarnessLaunchDescription {
   readonly loginMode: HarnessAuthBinding["method"] | CredentialSourceLoginMode;
   readonly image: string;
   readonly command: readonly string[];
   /** Optional identity that a Sandbox must preserve in full or reject before provisioning. */
   readonly workloadIdentity?: SandboxWorkloadIdentity;
-  readonly workspaceMounts: readonly SandboxWorkspaceMount[];
+  readonly retainedDirectories: readonly HarnessRetainedDirectory[];
   /** Initialize the mounted workspace privately before starting the Harness; never copy file contents here. */
   readonly workspaceSetup?: {
     readonly id: string;
@@ -76,15 +118,17 @@ export interface HarnessWorkloadRequirements {
   };
   readonly environment: readonly SandboxEnvironmentVariable[];
   readonly files: readonly SandboxWorkloadFile[];
-  /** Credential Gateway attachments the paired Sandbox must consume in full. */
+  /** Credential Source attachments the paired Sandbox must consume in full. */
   readonly credentialAttachments: readonly CredentialSourceAttachment[];
-  readonly proxyWiring?: ProxyWiring;
   readonly labels: Readonly<Record<string, string>>;
 }
 
+export interface HarnessWorkloadRequirements extends HarnessLaunchDescription {
+  /** Compute-owned storage only. Empty when the provider owns retained storage. */
+  readonly workspaceMounts: readonly SandboxWorkspaceMount[];
+}
+
 export interface SandboxResourceRef {
-  /** Trusted Sandbox output, including its exact auxiliary rules, for independent observation. */
-  readonly proxyWiring?: ProxyWiring;
   readonly namespaceName: string;
   readonly resourceName: string;
   readonly agentId: string;
@@ -197,6 +241,20 @@ export type HarnessExecutionModeSupport =
   | { readonly supported: true; readonly reason?: never }
   | { readonly supported: false; readonly reason?: string };
 
+export interface SandboxNetworkPolicyScope {
+  /** Preserve and enforce these limits on exact DNS additions or refuse the policy. */
+  readonly publicOnlyAdditions?: readonly PublicOnlyAddition[];
+  /** Verified integration grants; never ordinary Agent additions. Unsupported Drivers must refuse. */
+  readonly deploymentGrants?: readonly SandboxDeploymentNetworkGrant[];
+  readonly repositoryCredentials?: boolean;
+  /**
+   * Staged plugin downloads use this executable. `ANY_EXECUTABLE` (`"/**"`) qualifies and keeps
+   * every declared executable in the artifact rules; `null` removes them; absent leaves defaults
+   * unchanged.
+   */
+  readonly pluginArtifactConsumer?: string | null;
+}
+
 export interface SandboxDriver extends Driver {
   /**
    * OpenClaw mode support, set in the constructor from Driver identity and Installation settings.
@@ -206,8 +264,16 @@ export interface SandboxDriver extends Driver {
     readonly openclaw: Readonly<Record<HarnessExecutionMode, HarnessExecutionModeSupport>>;
   };
   readonly repositoryAccess?: SandboxRepositoryAccess;
+  /** A provider-owned Harness can receive plugin content inline in its workload files. */
+  readonly supportsInlinePluginFiles?: true;
+  /** Executables qualified for managed MCP credential injection, keyed by Harness ID. */
+  readonly managedMcpBinaries?: Readonly<Record<string, readonly string[]>>;
+  /** Provider owns durable Harness storage and reports lifecycle through observeHarness. */
+  readonly workspaceStorage?: "provider";
+
   /** Explicit support; a networking facet alone never grants editable policy. */
   readonly networkPolicy?: {
+    readonly distinguishesExecutable: boolean;
     readonly wildcards: boolean;
     readonly portRanges: boolean;
     readonly live: boolean;
@@ -221,15 +287,19 @@ export interface SandboxDriver extends Driver {
     additions: readonly SandboxNetworkGrant[],
     version: number,
     defaults?: SandboxPolicySnapshot["defaults"],
-    scope?: { readonly repositoryCredentials?: boolean },
+    scope?: SandboxNetworkPolicyScope,
   ): SandboxPolicySnapshot;
   /**
-   * Side-effect-free admission for protected, dedicated Codex repository execution.
-   * A normal network-policy result cannot acknowledge this purpose. The result names
-   * exactly the qualified defaults map's keys and carries no Agent additions.
-   * Absence refuses this composition; it never imports ordinary defaults.
+   * Side-effect-free admission of the exact ACL against the base network snapshot.
+   * Return the opaque effective policy document with inspected HTTPS, additive ENFORCE and
+   * default deny. Refuse conflicts with these requirements or protected execution.
+   * Omission refuses even an empty ACL.
    */
-  admitProtectedCodexArtifactPolicy?(version: number): ProtectedCodexArtifactPolicyAdmission;
+  admitRepositoryNetworkPolicy?(
+    policy: RepositoryNetworkPolicy,
+    network: SandboxPolicySnapshot,
+    scope?: SandboxNetworkPolicyScope,
+  ): SandboxPolicySnapshot["defaults"];
   observeNetworkPolicy?(
     context: SandboxLogContext,
     snapshot: SandboxPolicySnapshot,
@@ -276,24 +346,24 @@ export interface SandboxDriver extends Driver {
     harness: Readonly<RevisionHarnessDescriptor>,
   ): OpenClawConfigurationDocument;
   ensureNamespace?(context: SandboxNamespaceContext): Promise<void>;
-  provisionHarness?(context: SandboxHarnessContext): Promise<SandboxResourceRef>;
-  /** The launcher stays held while the Driver observes its request challenge.
-   * A denial observed here can select material, never release work. */
-  observeHeldRepositoryGitPreview?(
-    context: SandboxHarnessStatusContext,
-  ): Promise<"held" | "installed" | undefined>;
+  /** Provision the revision's Sandbox without starting its credential-using Harness. */
+  provisionStagedHarness?(context: SandboxHarnessContext): Promise<CredentialDeploymentTarget>;
   /**
-   * Release the exact protected Harness startup only after Compute has committed
-   * this current installation. Authenticate the transport peer and bind its fresh
-   * startup challenge to the admitted execution/plan. No material or send authority
-   * is conveyed. A starting transport may remain pending until the next reconcile.
+   * Bind the retained staged Sandbox, which maintenance never provisions again, to runtime audit
+   * again (for example after audit is turned on again). Resolves without effect when audit is off.
    */
-  enrollHarness?(
-    context: SandboxHarnessStatusContext,
-    installation: EgressInstallation,
-    /** Compute alone may release this exact fresh startup; the transport bearer cannot. */
-    release: (startupId: string) => Promise<Readonly<Record<string, unknown>>>,
+  enrollStagedHarnessAudit?(context: SandboxHarnessContext, sandboxId: string): Promise<void>;
+  /** Prepare a fresh launch after the revision's network and credential route are ready. */
+  prepareStagedHarness?(
+    context: SandboxHarnessContext,
+    projections: readonly CredentialProjection[],
   ): Promise<void>;
+  /** Start the prepared Harness during authorized revision activation. */
+  activateStagedHarness?(
+    context: SandboxNamespaceContext &
+      Pick<CredentialDeploymentContext, "revision" | "dispatchStagedWrite">,
+  ): Promise<void>;
+  provisionHarness?(context: SandboxHarnessContext): Promise<SandboxResourceRef>;
   /**
    * Returns the provider-owned transport for the exact provisioned Harness. When present,
    * Compute must route the Agent Gateway through this endpoint instead of its native Harness

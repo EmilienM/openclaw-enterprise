@@ -44,8 +44,8 @@ spec:
     - OCE_COMMIT={{revision}}
   - name: build-platforms
     value:
-    - linux-m2xlarge/arm64
-    - linux-m2xlarge/amd64
+    - linux-d160-m2xlarge/arm64
+    - linux-d160-m2xlarge/amd64
   - name: labels
     value:
     - name=agentic/oce-runtime

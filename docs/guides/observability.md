@@ -12,8 +12,8 @@ and restart the API. The console opens that URL in a separate tab after an
 Installation `administer` check. Configure authentication at the destination.
 The link does not change Collector export.
 For the demonstration Grafana stack, point the link to `/d/occ-observability`;
-that landing page lists its metrics and operational logs views. The demo does
-not provide traces.
+that landing page lists metrics, operational logs, and Agent traces when demo
+tracing is enabled.
 
 | Signal              | Available path                                                                                                                                                                                         |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -22,7 +22,9 @@ not provide traces.
 | Collector metrics   | Prometheus endpoint on port `8888` for the collection pipeline itself.                                                                                                                                 |
 | Audit records       | Stored separately in PostgreSQL; the Collector does not export them. See [Audit Log](topics/audit-log.md).                                                                                             |
 | Application metrics | Private OCC Prometheus endpoints enabled by default in Helm; see [production scraping](observability/metrics.md) and the [development dashboard](../testing/local.md#metrics-and-observability-tests). |
-| Distributed traces  | No application tracing pipeline is installed.                                                                                                                                                          |
+| Agent turn traces   | Opt-in OpenTelemetry export from managed Kubernetes Gateways. See [Agent tracing](observability/agent-tracing.md).                                                                                     |
+
+The Konflux runtime image bundles diagnostics-otel, which is inactive unless configured.
 
 The default Helm installation needs no telemetry backend: operational logs go to
 container output at `info`, and private metrics listeners run with no scraper
@@ -30,10 +32,13 @@ ingress grant. Connect your collectors using this guide and the metrics guide.
 For disposable visualization, use the [demonstration stack](observability/demo.md),
 which is not recommended for production.
 
-The Collector exports predefined operational events and approved fields. It
-excludes arbitrary messages, prompts, responses, and Codex protocol output, even
-at `debug`. See the
-[security boundary](../reference/security.md#operational-log-collection-boundary).
+The Collector exports predefined operational events and approved fields.
+It drops prompt and response fields and Codex stdout protocol records even at
+`debug`. Some Codex operational messages and Gateway startup failures can reach
+the log backend with their original text. That text can still contain sensitive
+information. See the
+[operational log collection boundary](../reference/security.md#operational-log-collection-boundary)
+for the message filters.
 
 If your Compute Driver declares
 [deployment-managed runtime logging](../reference/drivers/compute.md#runtime-logging-ownership),
@@ -229,11 +234,14 @@ only to keep a reviewed custom configuration.
    app-server. Check the corresponding `openclaw-gateway` or `codex-app-server`
    records and `openclaw.agent.id` / `openclaw.revision.id` resource attributes.
 
-Retained record bodies hold the event name; `codex.turn` and `codex.tool_call`
-bodies are fixed text, and `codex.operational` keeps Codex's message when it is
-short plain text. Search for a request, Agent,
-or version by its attribute, not by body text; in Loki these are structured
-metadata, for example `{service_name="occ-worker"} | occ_revision_id="<id>"`.
+The Collector uses the event name as the record body by default. `codex.turn`
+and `codex.tool_call` use fixed text. For `codex.operational`, only messages from
+Codex app-server targets and two predefined retry messages can keep their
+original text. The Collector keeps the original text for these messages and
+`gateway.startup_failed` only if it passes the message filters. It drops
+`codex.operational` warnings whose body is the event name. Search by request,
+Agent, or Agent revision ID. In Loki, these attributes are structured metadata,
+for example `{service_name="occ-worker"} | occ_revision_id="<id>"`.
 
 A healthy Collector and local container output do not prove that the backend
 received the records. Only approved runtime events appear. Receiving API logs

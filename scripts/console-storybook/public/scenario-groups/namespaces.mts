@@ -8,6 +8,8 @@ type NamespaceRule = { path: "/namespaces" } & (
       method?: "GET";
       status: number;
       code?: ErrorCode;
+      skip?: number;
+      once?: true;
       hold?: never;
       data?: never;
     }
@@ -22,6 +24,14 @@ type NamespaceRule = { path: "/namespaces" } & (
       method: "POST";
       status: number;
       code?: ErrorCode;
+      hold?: never;
+      data?: never;
+    }
+  | {
+      method: "POST";
+      delayMs: number;
+      status?: never;
+      code?: never;
       hold?: never;
       data?: never;
     }
@@ -43,7 +53,10 @@ type NamespaceScenario = {
   gap?: string;
   mobile?: true;
   emptyAgents?: true;
+  pluginImport?: "admin";
   emptyNamespaces?: true;
+  additionalNamespaceNames?: readonly string[];
+  namespaceRechecks?: readonly NamespaceStatus[];
   observabilityDenied?: true;
   namespaceStatus?: NamespaceStatus;
   namespaceDeleteDenied?: true;
@@ -59,11 +72,32 @@ export const namespacesScenarios = {
     group: "Pages/Namespaces",
     name: "Ready and provisioning",
     path: "/console/namespaces",
+    pluginImport: "admin",
     description:
       "Installation-wide Namespace cards and Create Namespace, without a Namespace selector. Each card opens that Namespace's Agents; status badges read Ready or Provisioning.",
     steps: [
+      "Check that Namespace rows have no Import plugin action. Open Plugins to import into the selected Namespace or the Installation.",
       "Select Create Namespace, enter a unique name, and submit. The success dialog explains provisioning; Open Agents selects the created Namespace.",
       "Reset, then cancel a new form with Escape. No Namespace is created and focus returns to Create Namespace.",
+    ],
+  },
+  namespaceSearch: {
+    group: "Pages/Namespaces",
+    name: "Search by name or ID",
+    path: "/console/namespaces",
+    additionalNamespaceNames: Array.from(
+      { length: 24 },
+      (_, index) => `Team ${String(index + 1).padStart(2, "0")}`,
+    ),
+    emptyAgents: true,
+    namespaceStatus: "provisioning",
+    namespaceRechecks: ["ready"],
+    description: "Find a readable Namespace in a long list and return to it from Agents.",
+    steps: [
+      "Enter TEAM 22 in Search Namespaces. Check that only Team 22 is visible. Select Clear search inside the field, then paste an ID from a row to find it.",
+      "Enter a name that has no match. Check the no-match message, then select Clear search. The readable rows return and Search Namespaces has focus.",
+      "Focus Team 22 and press Enter. Go Back and check that Team 22 is focused and visible.",
+      "At phone width, repeat the search and use Clear search. Scroll to check the Ready and Provisioning badges.",
     ],
   },
   namespaceDelete: {
@@ -106,7 +140,7 @@ export const namespacesScenarios = {
       { click: "Delete Namespace" },
     ],
     description:
-      "A simulated NAMESPACE_NOT_EMPTY response names remaining resources the caller can read and counts the rest. Open Agents or Secrets, or inspect Configuration cleanup commands.",
+      "A simulated NAMESPACE_NOT_EMPTY response names remaining resources the caller can read and counts the rest. Open Agents or Credentials, or inspect Configuration cleanup commands.",
   },
   namespaceDeleteDenied: {
     group: "Pages/Namespaces",
@@ -114,7 +148,7 @@ export const namespacesScenarios = {
     path: "/console/namespaces",
     namespaceDeleteDenied: true,
     description:
-      "A member's advisory permission answer refuses deletion. The trash icon looks disabled and its reason says only an Installation administrator can delete a Namespace.",
+      "A member's trash icon is disabled. Hover over it, focus it with Tab, or tap it on a touchscreen to see which permission to ask an Installation administrator to check.",
   },
   namespaceDeleteRestricted: {
     group: "Pages/Namespaces",
@@ -122,7 +156,7 @@ export const namespacesScenarios = {
     path: "/console/namespaces",
     namespaceDeleteRestricted: true,
     description:
-      "An Installation administrator whom a deny Restriction keeps from deleting the Namespace. The reason names the Restriction and who can lift it, not an administrator to ask.",
+      "A simulated Restriction blocks an Installation administrator from deleting the Namespace. Hover over the trash icon to see the required permission and which IAM rules to check.",
     gap: "The permission answer is advisory. The controller still authorizes each delete.",
   },
   namespaceDeleteRefused: {
@@ -135,7 +169,7 @@ export const namespacesScenarios = {
       { click: "Delete Namespace" },
     ],
     description:
-      "A write can still be refused after the advisory read. The row shows the reason and request ID.",
+      "A write can still be refused after the advisory read. The row shows the access guidance and request ID.",
   },
   namespaceDeletePending: {
     group: "Pages/Namespaces",
@@ -147,7 +181,7 @@ export const namespacesScenarios = {
       { click: "Delete Namespace" },
     ],
     description:
-      "The pending write blocks dismissal and navigation. Its timeout requires a status read before another attempt.",
+      "The spinner appears beside Deleting… while the request blocks dismissal and navigation. The dialog closes when the simulated response confirms that cleanup started.",
   },
   namespaceDeleteUnknown: {
     group: "Pages/Namespaces",
@@ -277,6 +311,18 @@ export const namespacesScenarios = {
       "Enter a unique name and create. Inspect the provisioning explanation, then select Done to see the new Namespace or Open Agents to use it.",
     ],
   },
+  namespaceCreateWithProgress: {
+    group: "Pages/Namespaces",
+    name: "Namespace creation progress",
+    path: "/console/namespaces",
+    rules: [{ path: "/namespaces", method: "POST", delayMs: 4_500 }],
+    description:
+      "Create a Namespace to see the spinner while the request runs. The response confirms that setup started.",
+    steps: [
+      "Select Create Namespace, enter Support, and submit. Check the spinner beside Creating… on the disabled button.",
+      "Wait for the success dialog and select Done. The new row shows Provisioning with a spinner. Ready rows have no spinner.",
+    ],
+  },
   namespaceCreateMobile: {
     group: "Pages/Namespaces",
     name: "Create Namespace on mobile",
@@ -377,7 +423,7 @@ export const namespacesScenarios = {
       { selector: 'dialog button[type="submit"]', click: true },
     ],
     description:
-      "Creation succeeded in the simulated fixture. The dialog distinguishes provisioning from readiness and offers the new Namespace's Agents.",
+      "Creation succeeded in the simulated fixture. The dialog offers Open Agents after the created Namespace appears in the list.",
   },
   namespaceCreateUnreadable: {
     group: "Pages/Namespaces",
@@ -392,7 +438,21 @@ export const namespacesScenarios = {
       { selector: 'dialog button[type="submit"]', click: true },
     ],
     description:
-      "The caller may create Namespaces but not read them. The dialog says the Namespace was created and that their access does not include viewing it, and offers only Done.",
+      "This create-only caller's list omits the new Namespace. The dialog confirms creation, says the Namespace is unavailable to view, and offers Done.",
+  },
+  namespaceCreateAccessUnconfirmed: {
+    group: "Pages/Namespaces",
+    name: "Created with access unconfirmed",
+    path: "/console/namespaces",
+    rules: [
+      { path: "/namespaces", status: 503, code: "DEPENDENCY_UNAVAILABLE", skip: 1, once: true },
+    ],
+    description:
+      "Creation succeeded. The first access check failed, so the full name stays visible and Check access again repeats only the read.",
+    steps: [
+      "Create customer_support_north_america_service_reliability_and_escalations_production. The confirmation shows the full name and says access could not be confirmed.",
+      "Select Check access again. The next read finds the created Namespace and offers Open Agents.",
+    ],
   },
   namespacesDenied: {
     group: "Pages/Namespaces",

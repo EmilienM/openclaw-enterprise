@@ -1,8 +1,22 @@
+import { hostPatternCovered, hostPatternsMayOverlap } from "./host-pattern.ts";
 import { Type } from "typebox";
 import { Check } from "typebox/value";
+import type { ConnectionEndpoint } from "./connection-templates.ts";
 import type { ErrorDetail } from "./api/common.ts";
-import type { DeploymentRequestMatch, DeploymentRequestPolicy } from "./credential-deployment.ts";
-import { networkMatchDetails, SandboxNetworkGrantSchema } from "./sandbox-policy.ts";
+import type {
+  CredentialInjectionRule,
+  DeploymentRequestMatch,
+  DeploymentRequestPolicy,
+} from "./credential-deployment.ts";
+import {
+  ANY_EXECUTABLE,
+  hasExecutableSelector,
+  mergedPortRanges,
+  networkMatchDetails,
+  SandboxNetworkGrantSchema,
+  validDnsHost,
+} from "./sandbox-policy.ts";
+import { validRequestPath } from "./request-path.ts";
 
 type Destination = Pick<DeploymentRequestMatch, "host" | "ports">;
 type PortRanges = DeploymentRequestMatch["ports"];
@@ -31,26 +45,16 @@ const requestSchema = Type.Union([
 
 const { binary, host, ports } = SandboxNetworkGrantSchema.properties;
 const matchSchema = Type.Object(
-  {
-    binary,
-    host,
-    ports,
-    requestPolicy: Type.Optional(requestSchema),
-  },
+  { binary, host, ports, requestPolicy: Type.Optional(requestSchema) },
   strict,
 );
 
-export function hostCovered(host: string, ceiling: string): boolean {
-  if (host === ceiling) {
-    return true;
-  }
-  if (!ceiling.startsWith("*.") || host.startsWith("*.")) {
-    return false;
-  }
-  const suffix = ceiling.slice(1);
-  const label = host.slice(0, -suffix.length);
-  return host.endsWith(suffix) && label.length > 0 && !label.includes(".");
+/** A whole-Agent rule can reach an executable-specific route on the same destination. */
+export function executablesOverlap(left: string, right: string): boolean {
+  return left === right || left === ANY_EXECUTABLE || right === ANY_EXECUTABLE;
 }
+
+export const hostCovered = hostPatternCovered;
 
 export function portsCovered(ports: PortRanges, allowed: PortRanges): boolean {
   if (!ports.length || ports.some(({ from, to }) => from > to)) {
@@ -72,31 +76,9 @@ export function portsCovered(ports: PortRanges, allowed: PortRanges): boolean {
   });
 }
 
-// Match the original wire path. Only spaces and non-ASCII UTF-8 bytes may be escaped.
-function validPath(path: unknown, allowSubtree: boolean): path is string {
-  if (typeof path !== "string" || !path.startsWith("/") || path.includes("//")) {
-    return false;
-  }
-  const base = allowSubtree && path.endsWith("/**") ? path.slice(0, -3) : path;
-  if (!/^(?:[A-Za-z0-9._~!$&'()+,:=@/-]|%20|%[89A-F][0-9A-F])*$/.test(base)) {
-    return false;
-  }
-  try {
-    return decodeURIComponent(base)
-      .split("/")
-      .every((segment) => {
-        // A segment must remain one ordinary segment even if the origin normalizes Unicode.
-        const normalized = segment.normalize("NFKC");
-        return normalized !== "." && normalized !== ".." && !/[/%\\?#;*\p{Cc}]/u.test(normalized);
-      });
-  } catch {
-    return false;
-  }
-}
-
 /** A terminal subtree includes its base and descendants separated by a slash. */
 export function pathCovered(path: string, allowedPath: string): boolean {
-  if (!validPath(path, true) || !validPath(allowedPath, true)) {
+  if (!validRequestPath(path, true) || !validRequestPath(allowedPath, true)) {
     return false;
   }
   if (path === allowedPath) {
@@ -135,10 +117,14 @@ export function requestCovered(
   match: DeploymentRequestMatch,
   allowed: readonly DeploymentRequestMatch[],
 ): boolean {
+  if (!hasExecutableSelector(match)) {
+    return false;
+  }
   const allowedPorts = allowed
     .filter(
       (limit) =>
         match.binary === limit.binary &&
+        hasExecutableSelector(limit) &&
         hostCovered(match.host, limit.host) &&
         requestPolicyCovered(match.requestPolicy, limit.requestPolicy),
     )
@@ -146,9 +132,50 @@ export function requestCovered(
   return portsCovered(match.ports, allowedPorts);
 }
 
+/** Narrow reviewed consumer requests to the exact destinations authorized for its Source. */
+export function intersectCredentialRequests(
+  reviewed: readonly DeploymentRequestMatch[],
+  destinations: readonly ConnectionEndpoint[],
+): DeploymentRequestMatch[] {
+  const matches: DeploymentRequestMatch[] = [];
+  for (const rule of reviewed) {
+    for (const destination of destinations) {
+      const { host, port, path } = destination;
+      if (
+        destination.methods !== undefined &&
+        (rule.requestPolicy?.type !== "http" ||
+          !destination.methods.includes(rule.requestPolicy.method))
+      ) {
+        continue;
+      }
+      const ports = [{ from: port, to: port }];
+      if (
+        !validDnsHost(host) ||
+        !hostCovered(host, rule.host) ||
+        !Number.isInteger(port) ||
+        !portsCovered(ports, rule.ports)
+      ) {
+        continue;
+      }
+      let policy = rule.requestPolicy;
+      if (!pathCovered(policy?.path ?? "/**", path)) {
+        if (policy?.type !== "http" || !pathCovered(path, policy.path)) {
+          continue;
+        }
+        policy = { ...policy, path };
+      }
+      const match = { ...rule, host, ports, ...(policy && { requestPolicy: policy }) };
+      if (!requestCovered(match, matches)) {
+        matches.push(match);
+      }
+    }
+  }
+  return matches;
+}
+
 function destinationsOverlap(a: Destination, b: Destination): boolean {
   return (
-    (hostCovered(a.host, b.host) || hostCovered(b.host, a.host)) &&
+    hostPatternsMayOverlap(a.host, b.host) &&
     a.ports.some((x) => b.ports.some((y) => x.from <= y.to && y.from <= x.to))
   );
 }
@@ -172,11 +199,8 @@ export function disjointRequests(
 }
 
 function conflictingAllowances(a: DeploymentRequestMatch, b: DeploymentRequestMatch): boolean {
-  // Same-kind allowances retain their own ports and requests. Mixing selector kinds on
-  // the same traffic can leave an HTTP or MCP restriction unenforced.
   return (
-    a.binary === b.binary &&
-    a.requestPolicy?.type !== b.requestPolicy?.type &&
+    executablesOverlap(a.binary, b.binary) &&
     destinationsOverlap(a, b) &&
     !disjointRequests(a.requestPolicy, b.requestPolicy)
   );
@@ -199,7 +223,7 @@ export function validateMatches(
     }
     details.push(...networkMatchDetails(rule, path));
     const policy = rule.requestPolicy;
-    if (policy && !validPath(policy.path, policy.type === "http")) {
+    if (policy && !validRequestPath(policy.path, policy.type === "http")) {
       details.push({
         path,
         code: "INVALID_VALUE",
@@ -220,24 +244,121 @@ export function validateMatches(
   if (details.length) {
     return details;
   }
-  matches.forEach((grant, index) => {
-    if (matches.slice(0, index).some((other) => conflictingAllowances(grant, other))) {
-      details.push({
-        path: `${pointer}/${index}`,
-        code: "INVALID_VALUE",
-        message: "Overlapping allowances would weaken a request restriction.",
-      });
+  // Thousands of ordinary additions can coexist with a few restricted requests.
+  // Same-kind allowances compose, so compare only across kinds.
+  const groups = new Map<DeploymentRequestPolicy["type"] | undefined, DeploymentRequestMatch[]>();
+  for (const [index, grant] of matches.entries()) {
+    const kind = grant.requestPolicy?.type;
+    for (const [previousKind, previous] of groups) {
+      if (kind !== previousKind && previous.some((other) => conflictingAllowances(grant, other))) {
+        details.push({
+          path: `${pointer}/${index}`,
+          code: "INVALID_VALUE",
+          message: "Overlapping allowances would weaken a request restriction.",
+        });
+        break;
+      }
     }
-  });
+    const group = groups.get(kind) ?? [];
+    group.push(grant);
+    groups.set(kind, group);
+  }
   return details;
 }
 
-export function intersectPorts(a: PortRanges, b: PortRanges): PortRanges {
-  return a.flatMap((x) =>
-    b.flatMap((y) => {
-      const from = Math.max(x.from, y.from);
-      const to = Math.min(x.to, y.to);
-      return from <= to ? [{ from, to }] : [];
-    }),
-  );
+const presentationSchema = Type.Object(
+  {
+    // RFC 9110 field-name is a nonempty ASCII token.
+    header: Type.String({ pattern: "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$" }),
+  },
+  strict,
+);
+
+export function credentialHeader(presentation: unknown): string | undefined {
+  return Check(presentationSchema, presentation) ? presentation.header.toLowerCase() : undefined;
+}
+
+/** Network grants contain no authority to inject a credential. */
+export function injectionRequestMatch({
+  presentation: _presentation,
+  ...request
+}: CredentialInjectionRule): DeploymentRequestMatch {
+  return request;
+}
+
+export function validateInjectionRules(
+  rules: readonly CredentialInjectionRule[],
+  pointer: string,
+): ErrorDetail[] {
+  const headers: string[] = [];
+  for (const [index, rule] of rules.entries()) {
+    const header = credentialHeader(rule?.presentation);
+    if (!header) {
+      return [
+        {
+          path: `${pointer}/${index}/presentation`,
+          code: "INVALID_VALUE",
+          message: "Specify one valid HTTP header for credential substitution.",
+        },
+      ];
+    }
+    headers.push(header);
+  }
+  const details = validateMatches(rules.map(injectionRequestMatch), pointer);
+  if (details.length || new Set(headers).size < 2) {
+    return details;
+  }
+  for (const [index, rule] of rules.entries()) {
+    if (
+      rules
+        .slice(0, index)
+        .some(
+          (other, i) =>
+            headers[i] !== headers[index] &&
+            executablesOverlap(rule.binary, other.binary) &&
+            destinationsOverlap(rule, other) &&
+            !disjointRequests(rule.requestPolicy, other.requestPolicy),
+        )
+    ) {
+      return [
+        {
+          path: `${pointer}/${index}`,
+          code: "INVALID_VALUE",
+          message: "Overlapping requests for one binding must use the same credential header.",
+        },
+      ];
+    }
+  }
+  return [];
+}
+
+export function intersectPorts(
+  a: readonly PortRanges[number][],
+  b: readonly PortRanges[number][],
+): PortRanges {
+  if (!a.length || !b.length) {
+    return [];
+  }
+  // Intersect the unions once. Pairwise expansion multiplies duplicate rules.
+  const left = mergedPortRanges(a);
+  const right = mergedPortRanges(b);
+  const result: PortRanges = [];
+  let i = 0;
+  let j = 0;
+  while (i < left.length && j < right.length) {
+    const x = left[i]!;
+    const y = right[j]!;
+    const from = Math.max(x.from, y.from);
+    const to = Math.min(x.to, y.to);
+    if (from <= to) {
+      result.push({ from, to });
+    }
+    if (x.to <= y.to) {
+      i++;
+    }
+    if (y.to <= x.to) {
+      j++;
+    }
+  }
+  return result;
 }

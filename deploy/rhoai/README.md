@@ -1,14 +1,12 @@
-# OpenShift deployment for RHOAI
+# OCE deployment on OpenShift
 
 Deployment assets for running OpenClaw Enterprise (OCE) and its OpenClaw
-Control Plane (OCC) on Red Hat OpenShift, including the OpenShell gateway, the
-OpenShell dashboard with Keycloak login, an authenticated Control UI Route, and
-Keycloak-backed team-claw identities for Codex Agents.
+Control Plane (OCC) on Red Hat OpenShift. The profile includes the OpenShell
+gateway, optional dashboard, and Agent browser access through OCC.
 
 These assets are opinionated for OpenShift. The OCE Helm chart, CLI, database
 migrations, and upgrade workflow remain the supported installation path; this
-directory adapts them with OpenShift admission, networking, routing, and
-identity resources.
+directory adapts them for OpenShift.
 
 This is a development deployment profile, not a production qualification. It is
 tested on OpenShift 4.22 with two `linux/amd64` workers, `gp3-csi` storage, the
@@ -17,18 +15,16 @@ Operator.
 
 ## Before you begin
 
-- Cluster administrator access to the target OpenShift cluster. Commands use the
+- Cluster administrator access to the target OpenShift cluster, using the
   current kubeconfig context.
 - OpenShift 4.22 or later, with at least two ready `amd64` nodes.
 - A CNI that enforces NetworkPolicies, and a block-backed RWO storage class.
-- The tool versions pinned by the repository's `mise.toml`: Go 1.27.3,
-  Node.js 24.22.1, Helm 3.19.2, `kubectl` 1.35.0, and `yq` v4.48.1. Run
-  `mise install` to install the pinned tools. `jq`, Git, OpenSSL, `curl`, and
-  `envsubst` come from the workstation.
+- The tool versions pinned by the repository's `mise.toml`, installed with
+  `mise install`. `jq`, Git, OpenSSL, `curl`, and `envsubst` come from the
+  workstation.
 - The OCE workspace dependencies installed in `OCE_CHECKOUT` with
   `pnpm install --frozen-lockfile`.
-- A clean OCE checkout for the release you deploy. When you deploy this
-  repository's mainline, use this clone.
+- A clean OCE checkout for the release you deploy; use this clone for mainline.
 
 Create a private input directory outside every checkout. Keep kubeconfigs,
 passwords, rendered overlays, and Secrets there.
@@ -49,11 +45,10 @@ oc whoami --show-server
 | ------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | `manifests/openshift/`    | Kustomize base stages and `test` overlay: operators, PostgreSQL, admission, OpenShell, control plane, routing. |
 | `manifests/dashboard/`    | Keycloak, dashboard and gateway OIDC values, and dashboard network access.                                     |
-| `manifests/native-admin/` | OCC admin launcher certificate, issuer, ingress, and network policy.                                           |
-| `manifests/widgets/`      | Dashboard widget preview Route and certificate.                                                                |
-| `manifests/agents/`       | Agent deployment procedure and the custom-model credential-source template.                                    |
+| `manifests/native-admin/` | OCC Agent browser certificate, issuer, ingress, and network policy.                                            |
+| `manifests/agents/`       | Agent deployment procedure.                                                                                    |
 | `manifests/presets/`      | Installation-wide team Agent Presets and their API, worker, and Job mount patches.                             |
-| `scripts/`                | Build, prepare, resolve, upgrade, validate, and team-login helpers; see [SCRIPTS.md](SCRIPTS.md).              |
+| `scripts/`                | Build, prepare, resolve, and validate helpers; see [SCRIPTS.md](SCRIPTS.md).                                   |
 | `tests/`                  | Offline tests for the scripts.                                                                                 |
 
 The Kustomize stages are documented in
@@ -63,13 +58,12 @@ and Keycloak procedure is in
 
 ## Deployment order
 
-Complete the sections in order. Create dependencies before the resources that
-use them, and wait for readiness between stages.
+Complete the sections in order and wait for readiness between stages.
 
 ### 1. Prepare the cluster
 
 Label one worker for the control plane and a different worker for Agent
-workloads. The bootstrap Pod, OCC, and Agent runtime all select these labels.
+workloads; the bootstrap Pod, OCC, and Agent runtime all select these labels.
 
 ```bash
 export CONTROL_NODE='<ready amd64 control node>'
@@ -106,8 +100,10 @@ yq -i '.spec.host = strenv(OCC_CONSOLE_HOST) |
   "$OCC_INPUT_DIRECTORY/console-route.yaml"
 ```
 
-Apply the fixed-UID admission stage. It creates `openclaw-system` and grants
-UID/GID 1000 to the Helm ServiceAccounts.
+Apply the admission stage. It creates `openclaw-system`. `prepare-inputs` sets
+`podIdentity: admission`, so the stock `restricted-v2` SCC assigns the UID and
+fsGroup of the control plane and Agent Pods. See
+[Let OpenShift assign Pod identity](../../docs/guides/deploy/openshift.md#let-openshift-assign-pod-identity).
 
 ```bash
 oc apply -k deploy/rhoai/manifests/openshift/overlays/test/admission
@@ -118,36 +114,49 @@ oc apply -k deploy/rhoai/manifests/openshift/overlays/test/admission
 Install the pinned Agent Sandbox controller, then the OpenShell gateway chart
 with the OpenShift values. The values pin the Red Hat Konflux images published
 on `quay.io/opendatahub` and keep the plaintext, single-tenant gateway profile.
+Managed-mode qualification runs against agent-sandbox v1.0.3; do not pair the
+managed workspace mode with an older controller.
 
 ```bash
 : "${OCC_INPUT_DIRECTORY:?Set the private input directory}"
 install -d -m 700 "$OCC_INPUT_DIRECTORY/openshell-charts"
 
-curl -fL https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.5.2/sandbox.yaml \
-  -o "$OCC_INPUT_DIRECTORY/agent-sandbox-v0.5.2.yaml"
+curl -fL https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.3/sandbox.yaml \
+  -o "$OCC_INPUT_DIRECTORY/agent-sandbox-v1.0.3.yaml"
 printf '%s  %s\n' \
-  230ee446d6035f631577e1c6b857f6973a8f09a0a853675d3cc34ebfe47abd6b \
-  "$OCC_INPUT_DIRECTORY/agent-sandbox-v0.5.2.yaml" | sha256sum -c
-oc apply -f "$OCC_INPUT_DIRECTORY/agent-sandbox-v0.5.2.yaml"
+  725fafdabe6aac202a89dc57f1cfe0e2e92f3164c8c2bd343fffca52f7039d96 \
+  "$OCC_INPUT_DIRECTORY/agent-sandbox-v1.0.3.yaml" | sha256sum -c
+oc apply -f "$OCC_INPUT_DIRECTORY/agent-sandbox-v1.0.3.yaml"
 oc -n agent-sandbox-system rollout status \
   deployment/agent-sandbox-controller --timeout=5m
 
-helm pull oci://ghcr.io/nvidia/openshell/helm-chart \
-  --version 0.1.6 --destination "$OCC_INPUT_DIRECTORY/openshell-charts"
-helm pull oci://ghcr.io/nvidia/openshell/openshell-workspace \
-  --version 0.1.6 --destination "$OCC_INPUT_DIRECTORY/openshell-charts"
-printf '%s  %s\n' \
-  0533ecf84f777954aaf6113a0813fbc9781ed2a5e6574fb807cebe9a818a1bd4 \
-  "$OCC_INPUT_DIRECTORY/openshell-charts/helm-chart-0.1.6.tgz" \
-  10452d43dcf24ff795239dc5daa0fffd509a16ff57739019f0ec084bb7ca37c5 \
-  "$OCC_INPUT_DIRECTORY/openshell-charts/openshell-workspace-0.1.6.tgz" \
-  | sha256sum -c
+# The gateway chart is packaged from the same midstream release as the
+# images: the rhaiv line carries chart changes that are not in the upstream
+# chart, so pulling the upstream chart would mix lines. Fetch the source
+# archive by its immutable commit, not the movable tag, and verify the
+# recorded checksum like every other downloaded artifact.
+export OPENSHELL_CHART_COMMIT=ee8defd5dcfac014e6dc24c0f62e5efa256fe9b7
+rm -f "$OCC_INPUT_DIRECTORY/openshell-charts/openshell-0.1.13.tgz"
+curl -fL "https://github.com/opendatahub-io/openshell/archive/${OPENSHELL_CHART_COMMIT}.tar.gz" \
+  -o "$OCC_INPUT_DIRECTORY/openshell-${OPENSHELL_CHART_COMMIT}.tar.gz" &&
+  printf '%s  %s\n' \
+    d41c391883a20b4e8fd93f8de6ab99aa17544e4c671fbc5b8c309c8b7b7d8437 \
+    "$OCC_INPUT_DIRECTORY/openshell-${OPENSHELL_CHART_COMMIT}.tar.gz" |
+    sha256sum -c &&
+  tar -xzf "$OCC_INPUT_DIRECTORY/openshell-${OPENSHELL_CHART_COMMIT}.tar.gz" \
+    -C "$OCC_INPUT_DIRECTORY" "openshell-${OPENSHELL_CHART_COMMIT}/deploy/helm/openshell" &&
+  sed -i 's/^version: 0.0.0/version: 0.1.13/; s/^appVersion: "0.0.0"/appVersion: "0.1.13"/' \
+    "$OCC_INPUT_DIRECTORY/openshell-${OPENSHELL_CHART_COMMIT}/deploy/helm/openshell/Chart.yaml" &&
+  yq -e '.version == "0.1.13" and .appVersion == "0.1.13"' \
+    "$OCC_INPUT_DIRECTORY/openshell-${OPENSHELL_CHART_COMMIT}/deploy/helm/openshell/Chart.yaml" &&
+  helm package "$OCC_INPUT_DIRECTORY/openshell-${OPENSHELL_CHART_COMMIT}/deploy/helm/openshell" \
+    --destination "$OCC_INPUT_DIRECTORY/openshell-charts"
 
 oc create namespace openshell-system --dry-run=client -o yaml | oc apply -f -
 oc apply -f deploy/rhoai/manifests/openshift/base/openshell/openshell-gateway-network-policy.yaml
-oc apply -f deploy/rhoai/manifests/openshift/base/openshell/control-plane-openshell-egress.yaml
+oc apply -f deploy/rhoai/manifests/openshift/base/openshell/openshell-runtimeclass.yaml
 helm upgrade --install openshell-gateway \
-  "$OCC_INPUT_DIRECTORY/openshell-charts/helm-chart-0.1.6.tgz" \
+  "$OCC_INPUT_DIRECTORY/openshell-charts/openshell-0.1.13.tgz" \
   --namespace openshell-system \
   -f deploy/rhoai/manifests/openshift/openshell-gateway-values.yaml \
   --wait --timeout 7m
@@ -158,16 +167,27 @@ oc -n openshell-system get pod openshell-gateway-0 \
 oc -n openshell-system get pvc
 ```
 
-The controller egress policy is required: without it, the OCE chart's
-default-deny egress blocks the API and worker from the gateway, and Namespace
-provisioning never completes. Expect the SCC annotation `restricted-v2` and a
-Bound claim.
+Expect the SCC annotation `restricted-v2` and a Bound claim.
+
+The gateway runs in managed workspace mode: OpenShell creates and owns the
+workspace namespaces, and their PVCs live there. `server.workspaceStorageClass`
+selects their StorageClass, pinned to `gp3-csi` in the values; an empty value
+would silently take the cluster default. Managed supervisors have unrestricted
+egress by OpenShell's own policy.
+
+`server.defaultRuntimeClassName` gives every Sandbox Pod the
+`openshell-sandbox` RuntimeClass, which runs it under crun on the
+`oce-role=agent` nodes. OCC sets no RuntimeClass, so without the value the
+scheduler can place Sandboxes on the control node.
 
 The plaintext gateway is for an isolated single-tenant cluster. Its
 NetworkPolicy matches namespace and pod labels, which are not an authentication
 boundary. Use the `manifests/openshift/openshell-mtls` overlay and the
 `scripts/openshell-mtls-post-render` post-renderer on any cluster with users
 beyond the OCE control plane.
+
+To move the pinned release, follow
+[Bump the pinned OpenShell release](UPGRADE.md#bump-the-pinned-openshell-release).
 
 ### 3. Resolve the OCE images
 
@@ -190,13 +210,11 @@ git -C "$OCE_CHECKOUT" diff --stat "$OCC_REV"..HEAD -- \
 ```
 
 A non-empty diff means the chart or CLI differs from the image build. Deploy
-from a clean checkout at `OCC_REV`, and carry these deployment assets into that
-checkout.
+from a clean checkout at `OCC_REV` and carry these deployment assets into it.
 
 ### 4. Install PostgreSQL and prepare inputs
 
-Install the PostgreSQL Operator and cluster, then wait for the primary Pod and
-its data claim:
+Install the PostgreSQL Operator and cluster, then wait for the primary Pod:
 
 ```bash
 oc apply -f deploy/rhoai/manifests/openshift/base/operators/postgres-operator.yaml
@@ -219,7 +237,7 @@ oc -n openclaw-postgres wait --for=condition=Ready pod \
 
 Run the bootstrap SQL once for a fresh database, then write the private
 connection files with full TLS verification. Never put these passwords in Helm
-values or the Installation YAML.
+values or the Installation.
 
 ```bash
 openssl rand -hex 24 > "$OCC_INPUT_DIRECTORY/occ-migrator-password"
@@ -253,75 +271,92 @@ for role, password_file, output_file in (
 PY
 ```
 
-Prepare the OpenShift inputs and apply the control-plane egress policies:
+Prepare the OpenShift inputs and apply the PostgreSQL egress policy:
 
 ```bash
 source "$OCC_INPUT_DIRECTORY/images.env"
 export OCC_ADMIN_EMAIL='occ-admin@example.test'
 deploy/rhoai/scripts/prepare-inputs
 oc apply -f "$OCC_INPUT_DIRECTORY/control-plane-postgres-egress.yaml"
-oc apply -f "$OCC_INPUT_DIRECTORY/control-plane-kube-api-egress.yaml"
 ```
 
-Review the generated `values.yaml` and `installation.yaml` before continuing.
-They assume `gp3-csi`, the `oce-role` labels, and the default OpenShift DNS and
-ingress selectors. Adjust them for another profile.
+Review the generated `values.yaml` and `installation.yaml`; they assume
+`gp3-csi`, the `oce-role` labels, and the default OpenShift DNS and ingress
+selectors.
 
-Prepare the bootstrap volume with a temporary SCC, then remove the temporary
-grants:
+Optional: to use Slack channels, install the Envoy Gateway controller before
+installing OCC (the pinned commands in
+[Enable private Agent routing](manifests/openshift/README.md#enable-private-agent-routing)),
+then run `deploy/rhoai/scripts/prepare-channel-egress`. It verifies the Envoy
+prerequisites and writes the matching `channelEgress` Helm and Installation
+settings from the cluster's discovered Pod, Service, and node ranges. The chart
+renders the channel Gateway and its egress fleet at install time, so these
+inputs must be in place before the OCC install.
+
+`agentNativeAdmin.domain` is `agents.` plus the Console host's parent domain,
+for example `agents.$CLUSTER_APPS_DOMAIN`. The chart requires this suffix even
+with the launcher disabled, because the Console session cookie is scoped to the
+shared parent domain. A retained `values.yaml` keeps an existing value.
+
+Generate the bootstrap administrator credentials once, then create the
+bootstrap Secret before Helm. The chart reads `admin-password` and
+`admin-service-key` from the Secret named by `bootstrap.credentials.secretName`
+(`occ-bootstrap-credentials` from `prepare-inputs`). The service key is `occ_`
+plus 32 random bytes in unpadded base64url; the JSON file wraps that key for
+the `occ` CLI.
 
 ```bash
-oc -n openclaw-system apply -f "$OCC_INPUT_DIRECTORY/bootstrap-pvc.yaml"
-oc apply -f deploy/rhoai/manifests/openshift/bootstrap-prep-scc.yaml
-"$OCE_CHECKOUT/scripts/prepare-bootstrap-volume" --kubeconfig "$KUBECONFIG" \
-  --context "$(oc config current-context)" --namespace openclaw-system \
-  --claim occ-bootstrap-admin-password --image "$CONTROLLER_IMAGE" \
-  --node-selector oce-role=control
-oc -n openclaw-system delete rolebinding oce-bootstrap-volume-prep
-oc -n openclaw-system delete role oce-bootstrap-volume-prep
-oc delete scc oce-bootstrap-volume-prep
+python3 - "$OCC_INPUT_DIRECTORY" <<'PY'
+import json
+import secrets
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+key = 'occ_' + secrets.token_urlsafe(32)
+for name, value in (
+    ('initial-admin-password', secrets.token_hex(24)),
+    ('initial-admin-service-key', key),
+    ('initial-admin-service-key.json', json.dumps({'data': {'key': key}})),
+):
+    with (root / name).open('x') as output:
+        output.write(value)
+PY
+yq -e '.bootstrap.credentials.secretName == "occ-bootstrap-credentials"' \
+  "$OCC_INPUT_DIRECTORY/values.yaml"
+oc -n openclaw-system create secret generic occ-bootstrap-credentials \
+  --from-file=admin-password="$OCC_INPUT_DIRECTORY/initial-admin-password" \
+  --from-file=admin-service-key="$OCC_INPUT_DIRECTORY/initial-admin-service-key"
 ```
 
-Render the pinned workspace chart and merge its four resources, the provider
-harness address, and the runtime class into the Installation:
+The script refuses to overwrite existing files. Bootstrap registers these
+credentials only on a fresh install and never returns them, so keep the files.
+`occ installation install` can generate the files and create the Secret
+instead; see
+[production installation](../../docs/guides/deploy/production-installation.md#choose-bootstrap-credential-preparation).
+
+Merge the Installation fragment and the provider harness address into the
+Installation. The fragment also sizes Sandbox Pods
+(`drivers.sandbox.configuration.kubernetes.agentResources`): without it they
+run `BestEffort`, with no memory limit.
 
 ```bash
-export OPEN_SHELL_CHART="$OCC_INPUT_DIRECTORY/openshell-charts/openshell-workspace-0.1.6.tgz"
-helm template openshell-workspace "$OPEN_SHELL_CHART" \
-  --namespace openclaw-workspace-template \
-  -f deploy/rhoai/manifests/openshift/openshell-workspace-values.yaml \
-  > "$OCC_INPUT_DIRECTORY/openshell-workspace-rendered.yaml"
-yq eval-all -o=json -I=0 '[.] | del(.[].metadata.namespace)' \
-  "$OCC_INPUT_DIRECTORY/openshell-workspace-rendered.yaml" \
-  > "$OCC_INPUT_DIRECTORY/openshell-workspace-resources.json"
 export OPEN_SHELL_FRAGMENT=deploy/rhoai/manifests/openshift/openshell-installation-fragment.yaml
-export OPEN_SHELL_WORKSPACE_RESOURCES="$OCC_INPUT_DIRECTORY/openshell-workspace-resources.json"
 yq -i '. *= load(strenv(OPEN_SHELL_FRAGMENT))' "$OCC_INPUT_DIRECTORY/installation.yaml"
 export OPENSHELL_SERVICE_IP="$(oc -n openshell-system get service openshell-gateway \
   -o jsonpath='{.spec.clusterIP}')"
-yq -i '.drivers.compute.configuration.network.providerHarness.address = strenv(OPENSHELL_SERVICE_IP) |
-  .drivers.sandbox.configuration.gateway.operatorWorkspaceResources = load(strenv(OPEN_SHELL_WORKSPACE_RESOURCES))' \
-  "$OCC_INPUT_DIRECTORY/installation.yaml"
-yq -e '.drivers.sandbox.configuration.gateway.operatorWorkspaceResources | length == 4' \
+yq -i '.drivers.compute.configuration.network.providerHarness.address = strenv(OPENSHELL_SERVICE_IP)' \
   "$OCC_INPUT_DIRECTORY/installation.yaml"
 deploy/rhoai/scripts/validate-installation "$OCC_INPUT_DIRECTORY/installation.yaml"
-oc apply -f deploy/rhoai/manifests/openshift/base/openshell/openshell-runtimeclass.yaml
-oc apply -f deploy/rhoai/manifests/openshift/base/openshell/openshell-workspace-writer-clusterrole.yaml
 ```
 
-The fragment lists the Sandbox executables that may carry tool sources:
+The service integration is a prototype pending RFC review and cluster
+qualification.
 
-```yaml
-drivers:
-  credential_gateway:
-    configuration:
-      toolBinaries:
-        - /usr/local/bin/gh
-        - /usr/libexec/git-core/git-remote-http
-```
-
-Without `toolBinaries`, OpenShell omits the `bearer-token` and OAuth2 tool-source
-types from its catalog. Add a path only when the runtime image contains it.
+OCC is the Installation's TokenService
+(`drivers.token_service: {id: occ, configuration: {}}`) and pushes provider
+profiles through the gateway. The `source-control` rule's `gh` and git helper
+binaries are plain network-policy entries and receive no credential.
 
 Create the four system Secrets once, then install OCC:
 
@@ -351,7 +386,7 @@ Do not scope the dry run with `-n openclaw-system`: the chart renders its own
 `oce-installation-secrets-*` Namespace, and a fixed namespace makes `oc apply`
 reject those objects.
 
-After the API Service and Pod are ready, apply the Console Route and verify it:
+After the API Service and Pod are ready, apply and verify the Console Route:
 
 ```bash
 oc apply -f "$OCC_INPUT_DIRECTORY/console-route.yaml"
@@ -362,8 +397,8 @@ curl --fail --silent --show-error "https://$OCC_CONSOLE_HOST/console/login" >/de
 ### 5. Grant tenant access
 
 Bootstrap queues Namespace provisioning immediately. Find the assigned
-Namespace and apply the exact worker and API grants without waiting, because a
-Namespace that has not converged within 15 minutes is marked `failed`.
+Namespace and apply the exact worker and API grants without waiting; a Namespace
+that has not converged within 15 minutes is marked `failed`.
 
 ```bash
 export OCC_NAMESPACE="$(oc get namespaces -l openclaw.dev/namespace -o json |
@@ -372,23 +407,12 @@ export OCC_NAMESPACE="$(oc get namespaces -l openclaw.dev/namespace -o json |
 deploy/rhoai/scripts/grant-tenant-access
 ```
 
-### 6. Retrieve bootstrap credentials and build the CLI
+### 6. Build the CLI and sign in
+
+The bootstrap credentials are already in `$OCC_INPUT_DIRECTORY` from step 4.
+Point the CLI at the client key file:
 
 ```bash
-install -m 600 deploy/rhoai/manifests/openshift/bootstrap-read-pod.yaml \
-  "$OCC_INPUT_DIRECTORY/bootstrap-read-pod.yaml"
-yq -i '.spec.containers[0].image = strenv(CONTROLLER_IMAGE)' \
-  "$OCC_INPUT_DIRECTORY/bootstrap-read-pod.yaml"
-oc apply -f "$OCC_INPUT_DIRECTORY/bootstrap-read-pod.yaml"
-oc -n openclaw-system wait --for=condition=Ready pod/occ-bootstrap-read --timeout=90s
-oc -n openclaw-system exec pod/occ-bootstrap-read -- \
-  cat /bootstrap/initial-admin-service-key.json > "$OCC_INPUT_DIRECTORY/initial-admin-service-key.json"
-oc -n openclaw-system exec pod/occ-bootstrap-read -- \
-  cat /bootstrap/initial-admin-password > "$OCC_INPUT_DIRECTORY/initial-admin-password"
-chmod 600 "$OCC_INPUT_DIRECTORY/initial-admin-service-key.json" \
-  "$OCC_INPUT_DIRECTORY/initial-admin-password"
-oc -n openclaw-system delete pod occ-bootstrap-read --wait=true
-
 export OCC_URL="https://$OCC_CONSOLE_HOST"
 export OCC_SERVICE_KEY_FILE="$OCC_INPUT_DIRECTORY/initial-admin-service-key.json"
 deploy/rhoai/scripts/build-occ
@@ -397,125 +421,74 @@ deploy/rhoai/bin/occ namespace list
 ```
 
 The default Namespace must report `ready`. Sign in to
-`https://$OCC_CONSOLE_HOST/console/login` with `OCC_ADMIN_EMAIL` and the saved
-bootstrap password.
+`https://$OCC_CONSOLE_HOST/console/login` with `OCC_ADMIN_EMAIL` and the
+password in `$OCC_INPUT_DIRECTORY/initial-admin-password`.
 
-### 7. Deploy the first Agent and the Control UI
+### 7. Deploy the first Agent and grant access
 
-Enable private Envoy routing before creating an Agent. Follow
-[Enable private Agent routing](manifests/openshift/README.md#enable-private-agent-routing).
+[Enable private Agent routing](manifests/openshift/README.md#enable-private-agent-routing)
+and [deploy the first Agent](manifests/agents/README.md). Enable
+[OCC browser access](manifests/agents/native-admin.md), grant the user access
+through [OCE IAM](manifests/agents/user-onboarding.md), and verify a model turn
+from the Agent's OCC page.
 
-Deploy one dedicated Codex Agent as described in
-[manifests/agents/README.md](manifests/agents/README.md). It selects the tenant,
-attaches it to the private Gateway, registers the model credential, creates the
-Configuration and Agent, grants the exact credential source and Gateway SCC, and
-verifies the deployment.
-
-After the Agent reports `succeeded`, add its authenticated Control UI Route:
-[Control UI Route](manifests/openshift/README.md#control-ui-route). Apply the
-OAuth proxy, grant access to the intended OpenShift user, add the Route origin
-to the Configuration, redeploy the Agent, and complete a real model turn.
+For teammates who already sign in with Keycloak,
+[set up Namespace creator access](manifests/agents/dedicated-namespaces.md).
+Then share [Create an Agent in a dedicated Namespace](manifests/agents/create-agent-in-dedicated-namespace.md).
 
 ## Optional: OpenShell dashboard and Keycloak
 
-The dashboard adds a separate Keycloak login for inspecting the OpenShell
-gateway. OCC and Agent sign-in stay unchanged. Follow
-[manifests/dashboard/README.md](manifests/dashboard/README.md) after OCC,
-OpenShell, and PostgreSQL are working.
+Follow [OpenShell dashboard setup](manifests/dashboard/README.md) to enable
+dashboard sign-in. Dashboard access has its own client and roles.
 
-## Optional: team-claw Keycloak login
+## Optional: Sign in to OCC with Keycloak
 
-Run one Codex Agent with individual human profiles and a shared workspace. The
-helpers create local Keycloak accounts, an exact OIDC client, a membership
-group, and an OAuth2 Proxy Deployment in the Agent's gateway Namespace. They
-require an OCE release with explicit human Gateway identities; verify the
-release before you start.
-
-Set the Agent identifiers and private paths:
-
-```bash
-export OCC_NAMESPACE='<OCC Namespace ID>'
-export AGENT_ID='<Agent ID>'
-export CONFIGURATION_ID='<Configuration ID>'
-export GATEWAY_NAMESPACE='<tenant Kubernetes namespace>'
-export GATEWAY_SERVICE='<gateway Service name>'
-export KEYCLOAK_URL='https://<keycloak-host>'
-export KEYCLOAK_REALM='team-claw'
-# REQUIRED for an existing realm; use values that do not exist there yet.
-export KEYCLOAK_CLIENT_ID='team-claw-browser'
-export KEYCLOAK_GROUP_NAME='team-claw-members'
-export TEAM_CLAW_HOST='<new login hostname>'
-export TEAM_LOGIN_DIRECTORY="$HOME/.local/state/openclaw-enterprise/team-login"
-install -d -m 700 "$TEAM_LOGIN_DIRECTORY"
-printf '%s\n' '["alice", "bob"]' > "$TEAM_LOGIN_DIRECTORY/users.json"
-printf '%s\n' '["alice"]' > "$TEAM_LOGIN_DIRECTORY/administrators.json"
-export TEAM_USERS_FILE="$TEAM_LOGIN_DIRECTORY/users.json"
-export TEAM_ADMIN_USERS_FILE="$TEAM_LOGIN_DIRECTORY/administrators.json"
-```
-
-Create a new realm with `deploy/rhoai/scripts/create-team-login-realm`. To reuse
-an existing application realm, run `deploy/rhoai/scripts/prepare-team-login-users`,
-then point `TEAM_USERS_FILE` at the generated `normalized-users.json` and use those
-normalized names in `TEAM_ADMIN_USERS_FILE`, then run
-`deploy/rhoai/scripts/add-agent-keycloak-client`. This order normalizes usernames
-before the client validates administrator membership. Each new account gets its
-own temporary password in `initial-passwords.json`; distribute each value to its
-owner and delete the file afterwards.
-
-Then prepare and deploy the proxy:
-
-```bash
-deploy/rhoai/bin/occ configuration get "$CONFIGURATION_ID" -o json \
-  > "$TEAM_LOGIN_DIRECTORY/current-configuration.json"
-export CONFIGURATION_FILE="$TEAM_LOGIN_DIRECTORY/current-configuration.json"
-deploy/rhoai/scripts/prepare-team-login
-deploy/rhoai/scripts/configure-team-login-scopes
-oc apply --dry-run=server -f "$TEAM_LOGIN_DIRECTORY/proxy-manifests-private.json"
-oc apply -f "$TEAM_LOGIN_DIRECTORY/proxy-manifests-private.json"
-```
-
-Deploy the updated Configuration without `gateway.roles`, require deployment
-status `succeeded`, then verify two different human logins. Remove the Agent's
-previous shared-admin OAuth proxy only after the new proxy works; it bypasses
-the per-person identity grants.
+Use a [dedicated OCE OIDC client](../../docs/guides/deploy/oidc-keycloak.md#create-the-oce-client)
+and [configure OCC's sign-in settings](../../docs/guides/deploy/oidc-sign-in.md#configure-the-chart).
+[Activate external sign-in](../../docs/guides/deploy/production-installation.md#enable-external-browser-sign-in)
+and verify the password recovery account. [Attach each user's Keycloak subject](../../docs/guides/deploy/oidc-sign-in.md#attach-and-detach)
+to their OCC account. Use the [onboarding plan](manifests/agents/user-onboarding.md)
+for grant selection and verification.
 
 ## Other profiles
 
-- **OCC admin launcher**: keep `agentNativeAdmin` disabled during bootstrap.
-  After private routing is ready, enable it in the private values and
-  Installation and apply `manifests/native-admin/` for the HTTPS admin
-  endpoint.
 - **OpenShell mTLS**: follow
   [openshell-mtls](manifests/openshift/openshell-mtls/README.md) to require
   client certificates, mount OCE's certificate, and keep the post-renderer on
   later gateway upgrades.
-- **Slack**: `scripts/prepare-slack` writes the API and gateway proxy inputs.
-  Redeploy affected Agents after applying the changed Helm and Installation
-  values.
-- **Widgets**: `scripts/prepare-widget-preview` prepares the preview inputs;
-  apply `manifests/widgets/` for the public Route and its certificate. The Route
-  reaches the Envoy sandbox listener, so Compute's method and header filters
-  apply.
+- **Slack** uses the managed Envoy egress fleet. Install the Envoy Gateway
+  controller before the OCC chart, run `scripts/prepare-channel-egress` to
+  write the `channelEgress` Helm and Installation inputs, and install OCC
+  with them. After the control plane is ready, grant the fleet's Envoy
+  ServiceAccount the nonroot SCC:
+
+  ```bash
+  CHANNEL_FLEET_DEPLOYMENT="$(oc -n envoy-gateway-system get deployments \
+    -l gateway.envoyproxy.io/owning-gateway-namespace=openclaw-system,gateway.envoyproxy.io/owning-gateway-name=openclaw-channel-egress \
+    -o name)"
+  CHANNEL_FLEET_SA="$(oc -n envoy-gateway-system get "$CHANNEL_FLEET_DEPLOYMENT" \
+    -o jsonpath='{.spec.template.spec.serviceAccountName}')"
+  oc -n envoy-gateway-system create rolebinding eg-channel-egress-nonroot \
+    --role=eg-nonroot-v2 --serviceaccount="envoy-gateway-system:$CHANNEL_FLEET_SA"
+  ```
+
+  The `eg-nonroot-v2` Role comes from the routing stage's
+  `envoy-controller-scc-rbac.yaml`. Use a Dedicated Agent in the managed
+  workspace mode. Follow [Connect Team Claw to Slack](manifests/agents/create-team-claw.md#connect-team-claw-to-slack)
+  to bind TokenService-managed Credential Sources and select a channel.
+
+- **HTML previews**: follow
+  [Enable HTML previews](../../docs/guides/deploy/native-admin.md#enable-html-previews).
+  Its example is for ingress-nginx. This profile has no OpenShift Route for
+  previews.
 
 ## Upgrade
 
-Use the selected OCE release's upgrade workflow; do not reapply bootstrap.
-
-```bash
-deploy/rhoai/scripts/upgrade --help
-```
-
-The wrapper delegates to `$OCE_CHECKOUT/scripts/upgrade-production-images`.
-Follow [upgrading OCE on Kubernetes](../../docs/guides/deploy/production-upgrade.md)
-and keep the saved `images.env`, Installation Secret, database Secrets, and
-signing key across releases. When you use the dashboard or mTLS profile, pass
-their values and post-renderer to every gateway upgrade.
-
-**Known issue:** With Helm 4, `scripts/upgrade-production-images` can refuse with `the Helm release changed before submission` after it
-stops the API and worker, because Helm 4's `helm status` includes live resources. Affected versions can leave the
-Installation Secret switched with the old controller, so the console stays down until restoration. Use a Helm 3 binary first on
-`PATH` until openclaw/openclaw-enterprise#6593 lands and is synced here. To recover, first confirm with `helm history` that the release revision is unchanged (no other upgrade ran); then restore the Installation Secret from the run's
-evidence directory, then scale the API and worker back up.
+Use `occ installation upgrade` from the reviewed release checkout; do not
+reapply bootstrap. Follow [Upgrade the OCE deployment](UPGRADE.md) to
+resolve the published images, check out their source revision, render the
+owner-only profile with `deploy/rhoai/scripts/prepare-upgrade-profile`, then
+run `plan`, `migration check`, and `apply`.
 
 ## Verification
 
@@ -523,37 +496,36 @@ evidence directory, then scale the API and worker back up.
 python3 -m unittest discover -s deploy/rhoai/tests -v
 oc kustomize deploy/rhoai/manifests/openshift/base
 oc kustomize deploy/rhoai/manifests/openshift/overlays/test
-oc kustomize deploy/rhoai/manifests/openshift/openshell-git
 oc kustomize deploy/rhoai/manifests/openshift/openshell-mtls
-oc kustomize deploy/rhoai/manifests/widgets
 ```
 
-The advisory `Check RHOAI deployment assets` workflow runs the script tests,
-shell-check, manifest parsing, and Kustomize renders when this directory
-changes.
+The advisory `Check RHOAI deployment assets` workflow runs these checks when
+this directory changes. Rendering the pinned gateway chart offline with
+`helm template` additionally needs `--api-versions agents.x-k8s.io/v1beta1`,
+or the chart's agent-sandbox preflight fails on the missing CRD.
 
 ## Limits
 
 - Example hostnames, IP addresses, and `${VARIABLE}` placeholders need private
-  deployment overrides. Keep credentials, kubeconfigs, and rendered overlays
-  outside this repository.
-- The PostgreSQL example runs one instance without backups or replicas. The
+  overrides; keep credentials, kubeconfigs, and rendered overlays outside the
+  repository.
+- The PostgreSQL example runs one instance without backups or replicas; the
   dashboard's Keycloak database inherits those limits.
-- The bootstrap SCC and its RoleBinding are temporary. Delete both after
-  preparing the bootstrap PVC.
-- The plaintext OpenShell gateway is single-tenant. Labels are not an
-  authentication boundary; use the mTLS profile otherwise.
+- The `occ-bootstrap-credentials` Secret and its source files grant both
+  bootstrap administrator identities. The chart reads the Secret only on
+  installation; editing it does not rotate credentials.
 - The storage class, node labels, DNS selectors, and router selectors assume
-  the profile described above. Adjust the private inputs for another cluster.
+  the profile above; adjust the private inputs for another cluster.
 - `prepare-inputs` records the router Pod addresses and the PostgreSQL primary
   address as snapshots. Run it once during bootstrap. After a node change,
   router restart, or database failover, run `prepare-inputs refresh` to update
   the discovered addresses and egress inputs without resetting routing,
-  approved API clients, the trusted-proxy preset, or admin-launcher settings.
-  Then apply the updated values, egress inputs, and Installation Secret.
-- The widget preview certificate is a wildcard for the whole apps domain, so
-  the private CA can vouch for every host under it. Trust that CA only on the
-  clients that use previews.
+  approved API clients, the trusted-proxy preset, or admin-launcher settings;
+  it also fills an empty `agentNativeAdmin.domain`. Then apply the updated values
+  and the Installation Secret. A stale router snapshot surfaces as API 403 responses
+  with `Production admission requires a direct request or forwarded headers
+from a configured trusted proxy`; run the refresh and reapply the values.
 - The cert-manager and PostgreSQL operator subscriptions approve channel
-  upgrades automatically; approve and pin them as the Keycloak operator does if
-  unattended operator changes are not acceptable.
+  upgrades automatically; pin them with `installPlanApproval: Manual` and
+  approve only the selected CSV, as the Keycloak procedure does, if unattended
+  changes are not acceptable.

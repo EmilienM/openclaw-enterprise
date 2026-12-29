@@ -628,12 +628,12 @@ export function registerHelmRollbackCases({ fixture }: { fixture: RecoveryFixtur
   });
 
   test("a staged retry with replaced local values still cannot replace the published attempt", async (t) => {
-    const f = await fixture(t);
+    const f = await fixture(t, { failBeforeHelmIntent: true });
     await runWithInjectedFault(f, "fail-migration");
     const original = await assertHelmIntent(f, 1, 2);
     const preparation = await f.readEvidence("parameters.json");
-    // Simulate loss at the last native read after local values replacement, before
-    // publishing the next intent. Resume must require explicit reconciliation.
+    // Simulate loss on the local record command after local values replacement,
+    // before publishing the next intent. Resume must require explicit reconciliation.
     await runWithInjectedFault(
       f,
       "fail-before-helm-intent",
@@ -658,15 +658,27 @@ export function registerHelmRollbackCases({ fixture }: { fixture: RecoveryFixtur
   test("certificate admission refusal leaves the incumbent controllers running", async (t) => {
     const f = await fixture(t, { controllerOnly: true, certificate: true });
     await f.failNext("refuse-certificate-admission");
-    await assert.rejects(f.run(), /certificate admission preflight failed/);
+    await assert.rejects(f.run(), (error) => {
+      assert.ok(error instanceof Error);
+      assert.ok("stderr" in error && typeof error.stderr === "string");
+      assert.match(error.stderr, /certificate admission preflight failed/);
+      assert.match(error.stderr, /No OCC writer was stopped/);
+      assert.match(error.stderr, /preflight-certificates\.err/);
+      assert.match(
+        error.stderr,
+        /If the webhook call timed out, check reachability from the Kubernetes API server to the cert-manager webhook/,
+      );
+      assert.doesNotMatch(error.stderr, /certificate webhook call timed out/);
+      return true;
+    });
     assert.deepEqual(await f.events(), ["certificate-admission"]);
     const state = await f.state();
     assert.equal(state.api, 1);
     assert.equal(state.worker, 1);
     assert.equal(state.version, 1);
-    assert.equal(
-      await f.readEvidence("preflight-certificates.err"),
-      "certificate webhook refused dry-run\n",
+    await assertPrivateReceipt(
+      join(f.evidence, "preflight-certificates.err"),
+      "certificate webhook call timed out\n",
     );
   });
 
@@ -722,6 +734,46 @@ export function registerHelmRollbackCases({ fixture }: { fixture: RecoveryFixtur
         });
       }
     }
+  });
+
+  test("OpenShift fixed-UID recovery accepts SCC defaults only on the retained initializer Pod", async (t) => {
+    const { f, state } = await interruptedUpgradeWithCompletedHook(t);
+    const pod = state.recoveryPod;
+    const context = requiredRecord(pod.spec.securityContext, "initializer Pod security context");
+    const annotations = requiredRecord(
+      asRecord(pod.metadata)?.annotations,
+      "initializer Pod annotations",
+    );
+    annotations["openshift.io/scc"] = "fixed-uid";
+    const defaults = { seLinuxOptions: { level: "s0:c29,c9" }, supplementalGroups: [1000] };
+    Object.assign(context, defaults);
+
+    // The same fields on the live Job would change its execution template,
+    // not describe the SCC admission of the already completed child.
+    const changedJob = structuredClone(state);
+    const job = resource(changedJob, "Job/oce-initialization");
+    Object.assign(
+      requiredRecord(templateSpec(job.spec).securityContext, "Job security context"),
+      defaults,
+    );
+    await assertRecoveryRefusedBeforeRollback(f, changedJob, /initializer Job execution differs/);
+
+    // An added SELinux type or a nonredundant group changes privileges.
+    for (const change of [
+      { seLinuxOptions: { level: "s0:c29,c9", type: "spc_t" } },
+      { supplementalGroups: [1000, 2000] },
+      { runAsUser: 2000 },
+    ]) {
+      const changedPod = structuredClone(state);
+      Object.assign(
+        requiredRecord(changedPod.recoveryPod.spec.securityContext, "Pod security context"),
+        change,
+      );
+      await assertRecoveryRefusedBeforeRollback(f, changedPod, /initializer Pod identity/);
+    }
+    await writeFile(join(f.directory, "state.json"), JSON.stringify(state));
+    await f.run(...recoverHelm);
+    assert.equal((await f.state()).rollbackSubmissions, 1);
   });
 
   test("recovery compares initializer resource quantities by value and refuses changed limits", async (t) => {

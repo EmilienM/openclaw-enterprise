@@ -24,7 +24,9 @@ assert.equal(shell.headers.get("cache-control"), "no-store");
 
 const css = await fetch(`${origin}/console/theme/colors.css`);
 assert.equal(css.status, 200);
-assert.ok((await css.text()).includes(`--color-accent: ${manifest.colors.accent}`));
+const paletteCss = await css.text();
+assert.ok(paletteCss.includes(`--color-light-accent: ${manifest.colors.accent};`));
+assert.ok(paletteCss.includes(`--color-dark-accent: ${manifest.darkColors.accent};`));
 
 for (const filename of [manifest.logo, manifest.favicon, manifest.appleTouchIcon]) {
   assert.ok(html.includes(`/console/theme/${filename}`));

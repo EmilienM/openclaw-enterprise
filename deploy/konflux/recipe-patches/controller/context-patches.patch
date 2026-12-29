@@ -1,0 +1,29 @@
+diff --git a/Dockerfile b/Dockerfile
+index c474283bd2..c7b1bd0f91 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -14,14 +14,22 @@ RUN apt-get update --error-on=any && apt-get upgrade -y && rm -rf /var/lib/apt/l
+ FROM ${BUILD_BASE} AS dependencies
+ WORKDIR /app
+ RUN node -e 'const [major, minor, patch] = process.versions.node.split(".").map(Number); if (major !== 24 || minor < 22 || (minor === 22 && patch < 1)) throw new Error(`Select a Node.js 24.22.1+ base image in the 24 series; found ${process.version}.`);'
+-COPY LICENSE package.json pnpm-workspace.yaml ./
+-COPY prefetch-input/oce-controller/pnpm-lock.yaml ./
++COPY LICENSE package.json ./
+ COPY apps/controller/package.json apps/controller/package.json
+ COPY packages/audit/package.json packages/audit/package.json
+ COPY packages/contracts/package.json packages/contracts/package.json
+ COPY packages/iam/package.json packages/iam/package.json
+ COPY packages/occ/package.json packages/occ/package.json
+ COPY packages/utils/package.json packages/utils/package.json
++# Apply install manifest patches before copying the frozen lock and policy.
++COPY deploy/konflux/patches/ /tmp/oce-fork-patches/
++RUN set -eu; \
++    for patch in /tmp/oce-fork-patches/*.patch; do \
++      [ -f "$patch" ] || continue; \
++      git apply --verbose "$patch" || { echo "$patch no longer applies. Drop it if upstream main ships the fix; otherwise regenerate it (deploy/konflux/patches/README.md)." >&2; exit 1; }; \
++    done
++COPY pnpm-workspace.yaml ./
++COPY prefetch-input/oce-controller/pnpm-lock.yaml ./
+ # Buildah needs the tool pins declared again in the dependencies stage.
+ ARG PNPM_OCE_VERSION
+ ARG PNPM_OCE_SHA512

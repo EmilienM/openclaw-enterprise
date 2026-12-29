@@ -29,5 +29,31 @@
     "infoSubtle": "#ECE6FF",
     "overlay": "#00000066",
     "focus": "#0066CC"
+  },
+  "darkColors": {
+    "bg": "#151515",
+    "surface": "#1F1F1F",
+    "surface2": "#292929",
+    "surfaceHover": "#383838",
+    "border": "#4D4D4D",
+    "borderStrong": "#8C8C8C",
+    "text": "#F2F2F2",
+    "textStrong": "#FFFFFF",
+    "textMuted": "#C7C7C7",
+    "accent": "#F56E6E",
+    "accentHover": "#F9A8A8",
+    "accentSubtle": "#3F0000",
+    "onAccent": "#151515",
+    "link": "#92C5F9",
+    "success": "#AFDC8F",
+    "successSubtle": "#183301",
+    "warning": "#FFE072",
+    "warningSubtle": "#54330B",
+    "danger": "#F89B78",
+    "dangerSubtle": "#4C1405",
+    "info": "#D0C5F4",
+    "infoSubtle": "#21134D",
+    "overlay": "#000000A3",
+    "focus": "#92C5F9"
   }
 }

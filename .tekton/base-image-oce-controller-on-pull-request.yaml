@@ -64,6 +64,8 @@ spec:
     value: "global-pull-secret"
   - name: hermetic
     value: "false"
+  - name: prefetch-input
+    value: '[{"type":"rpm","path":"prefetch-input/oce-controller"},{"type":"npm","path":"prefetch-input/oce-controller/npm"},{"type":"pnpm","path":"."}]'
   pipelineRef:
     params:
     - name: url

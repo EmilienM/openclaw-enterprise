@@ -6,6 +6,7 @@
 // than one after another in one. It starts the wrapper through the same scenario
 // helper as the startup probe files.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -17,13 +18,17 @@ import { DockerComputeDriver } from "../../apps/controller/src/drivers/compute/d
 import { imageSmokeTimeoutMultiplier } from "./image-smoke-timeout.ts";
 import { assertGatewayFirstTurnMemory, gatewayMemoryPeak } from "./runtime-image-memory.ts";
 import { runDocker } from "./runtime-image-docker.ts";
+import { hasDeferredAgentIntegrityGate } from "./runtime-image-gateway-observations.ts";
 import { image, imageTestOptions, gatewayStateVolume } from "./runtime-image-startup.ts";
 import {
   runStartupProbeScenario,
+  withStartupProbeEvidence,
+} from "./runtime-image-startup-probe.ts";
+import {
   observedValue,
   phaseAt,
-  withStartupProbeEvidence,
-} from "./runtime-image-startup-probe.mjs";
+  type StartupProbeSnapshot,
+} from "./runtime-image-startup-probe-observation.ts";
 
 // The probe files' one-core cap kept the Gateway CPU-throttled for these whole
 // cases; the production example allows up to four cores.
@@ -41,7 +46,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 // Runs in the Gateway container: waits for the runtime readiness endpoint the
 // kubelet probes, then sends one chat turn at once, as a client does on the
 // first message after Start. Prints the turn's outcome as JSON.
-async function firstTurnAfterReadiness({ budgetMs }: { budgetMs: number }): Promise<void> {
+type TurnOptions = { prompt?: string; sessionKey?: string; workspaceValue?: string };
+
+async function firstTurnAfterReadiness({
+  budgetMs,
+  prompt = "Reply with READY.",
+  sessionKey,
+  workspaceValue,
+}: TurnOptions & { budgetMs: number }): Promise<void> {
   const deadline = Date.now() + budgetMs;
   for (;;) {
     try {
@@ -60,16 +72,32 @@ async function firstTurnAfterReadiness({ budgetMs }: { budgetMs: number }): Prom
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
+  // Native startup returns 503 while an Agent database still awaits inspection.
+  // Check it once when Compute first reports ready, before attempting the turn.
+  const startup = await fetch("http://127.0.0.1:8080/startupz", {
+    signal: AbortSignal.timeout(2_000),
+  });
+  if (startup.status !== 200) {
+    process.stdout.write(
+      JSON.stringify({ error: "Native startup at Compute readiness: " + startup.status }),
+    );
+    return;
+  }
+  if (workspaceValue !== undefined) {
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile("/home/node/workspace/gateway-history.txt", workspaceValue);
+  }
   const response = await fetch("http://127.0.0.1:8080/v1/chat/completions", {
     method: "POST",
     headers: {
       authorization: `Bearer ${process.env.OPENCLAW_GATEWAY_PASSWORD}`,
       "content-type": "application/json",
+      ...(sessionKey === undefined ? {} : { "x-openclaw-session-key": sessionKey }),
     },
     body: JSON.stringify({
       model: "openclaw/default",
       stream: false,
-      messages: [{ role: "user", content: "Reply with READY." }],
+      messages: [{ role: "user", content: prompt }],
     }),
     signal: AbortSignal.timeout(120_000),
   });
@@ -102,12 +130,15 @@ async function firstTurnAfterReadiness({ budgetMs }: { budgetMs: number }): Prom
   );
 }
 
-async function sendFirstTurn(containerName: string): Promise<FirstTurnResult> {
+async function sendFirstTurn(
+  containerName: string,
+  options: TurnOptions = {},
+): Promise<FirstTurnResult> {
   const budgetMs = 240_000 * imageSmokeTimeoutMultiplier;
   const { stdout } = await inGatewayContainer(
     containerName,
     firstTurnAfterReadiness,
-    { budgetMs },
+    { budgetMs, ...options },
     budgetMs + 120_000,
   );
   const result: unknown = JSON.parse(stdout);
@@ -181,6 +212,29 @@ async function gatewayContainer(compute: DockerComputeDriver, containerName: str
   return container;
 }
 
+async function assertDeferredIntegrityGate(containerName: string, output: string): Promise<void> {
+  if (hasDeferredAgentIntegrityGate(output)) {
+    return;
+  }
+
+  // The startup worker can exit before Node forwards its last stderr writes.
+  // The volume also holds the predecessor's logs, so only use the replacement's records.
+  const { stdout } = await runDocker([
+    "exec",
+    containerName,
+    "sh",
+    "-ec",
+    `hostname
+sed -n '/agent database integrity gate/p' "$OPENCLAW_STATE_DIR"/logs/openclaw-*.log`,
+  ]);
+  const [hostname] = stdout.split("\n", 1);
+  assert.ok(hostname, "the replacement Gateway must have a hostname");
+  assert.ok(
+    hasDeferredAgentIntegrityGate(stdout, hostname),
+    "the replacement Gateway must report a deferred, pending integrity gate for main",
+  );
+}
+
 // Finding 2185: a Gateway Pod went Ready while OpenClaw was still inspecting
 // the agent database its previous process left without a release, and the
 // first chat turn after Start got HTTP 500. A Gateway killed without its
@@ -193,7 +247,7 @@ async function gatewayContainer(compute: DockerComputeDriver, containerName: str
 export function uncleanStopRestartTest(
   recovery: Recovery,
   title: string,
-  { midTurnCrash = false } = {},
+  { midTurnCrash = false, workspaceHistory = false } = {},
 ): void {
   test(title, { ...imageTestOptions, timeout: 900_000 }, async (t) => {
     assert.ok(image !== undefined, "the runtime image must be selected");
@@ -246,18 +300,32 @@ export function uncleanStopRestartTest(
         : undefined;
     const gatewayManagedMode = recovery === "Kubernetes";
     const heldPrompt = midTurnCrash ? "OCE_GATEWAY_CRASH_TEST" : undefined;
+    const sessionKey = "agent:main:gateway-restart-history";
+    const workspaceValue = workspaceHistory
+      ? "workspace-history-" + randomBytes(16).toString("hex")
+      : undefined;
     const first = await runStartupProbeScenario(t, {
       terminatedGatewayNamespace: undefined,
       kind: "gateway",
       mode: "answer",
       heldPrompt,
+      workspaceHistory,
       ...stateMount,
       podOwner,
       gatewayManagedMode,
       cpus: restartGatewayCpus,
-      until: ({ events }: { events: unknown[] }) => events.some(observedValue("ready", true)),
+      until: ({ events }: StartupProbeSnapshot) => events.some(observedValue("ready", true)),
       act: async ({ containerName }: { containerName: string }) => {
-        firstTurn = await sendFirstTurn(containerName);
+        firstTurn = await sendFirstTurn(
+          containerName,
+          workspaceValue === undefined
+            ? {}
+            : {
+                sessionKey,
+                workspaceValue,
+                prompt: "Read gateway-history.txt and report its value.",
+              },
+        );
         if (compute) {
           await compute["rememberEmbeddedGateway"](
             containerName,
@@ -269,7 +337,10 @@ export function uncleanStopRestartTest(
     });
     await withStartupProbeEvidence(first, async () => {
       assert.equal(firstTurn?.status, 200, `first Gateway turn: ${JSON.stringify(firstTurn)}`);
-      assert.equal(firstTurn?.content, "READY");
+      assert.equal(
+        firstTurn?.content,
+        workspaceValue === undefined ? "READY" : `Read ${workspaceValue}`,
+      );
     });
     // OpenClaw starts most of its worker threads on the first turn, which sets
     // the Gateway's memory high-water mark (finding 2700). The peak includes the
@@ -299,40 +370,56 @@ export function uncleanStopRestartTest(
     }
     // The restart's first turn goes out as soon as the runtime reports ready.
     let turn: FirstTurnResult | undefined;
+    let freshTurn: FirstTurnResult | undefined;
     // The original HTTP client disconnected. The Gateway can still resume its
     // stored turn after readiness, so let the provider answer resumed work too.
     const restarted = await runStartupProbeScenario(t, {
       terminatedGatewayNamespace,
       kind: "gateway",
       mode: "answer",
+      workspaceHistory,
       ...stateMount,
       podOwner,
       gatewayManagedMode,
       cpus: restartGatewayCpus,
-      until: ({ phases }: { phases: unknown[] }) => phaseAt(phases, "native-spawn") !== undefined,
+      until: ({ phases }: StartupProbeSnapshot) => phaseAt(phases, "native-spawn") !== undefined,
       act: async ({ containerName }: { containerName: string }) => {
         // A failed exec is reported with the wrapper output below.
-        turn = await sendFirstTurn(containerName).catch((error: unknown) => ({
+        const continuation = { prompt: "Report the retained workspace result." };
+        turn = await sendFirstTurn(
+          containerName,
+          workspaceHistory ? { ...continuation, sessionKey } : {},
+        ).catch((error: unknown) => ({
           error: error instanceof Error ? error.message : String(error),
         }));
+        if (workspaceHistory && turn.status === 200) {
+          // The same replacement can serve a fresh session, but that session lacks prior tool history.
+          freshTurn = await sendFirstTurn(containerName, {
+            ...continuation,
+            sessionKey: "agent:main:gateway-restart-fresh",
+          });
+        }
       },
     });
     await withStartupProbeEvidence(restarted, async () => {
       // Before the fix: HTTP 500 {"error":{"message":"internal error"}}.
       assert.equal(turn?.status, 200, `first turn after restart: ${JSON.stringify(turn)}`);
-      assert.equal(turn?.content, "READY");
+      assert.equal(
+        turn?.content,
+        workspaceValue === undefined ? "READY" : `Retained ${workspaceValue}`,
+      );
+      if (workspaceHistory) {
+        assert.equal(freshTurn?.status, 200);
+        assert.equal(freshTurn?.content, "History missing");
+      }
       if (!midTurnCrash) {
         if (recovery !== "operator") {
           assert.match(restarted.snapshot.output, /"recovered"\s*:\s*true/);
         }
         // Killing the entire container leaves the database lease unproven.
-        // The next Gateway must gate readiness on its deferred integrity check.
+        // The replacement detects it whether startup inspection finishes in the foreground or background.
         assert.match(restarted.snapshot.output, /previous release not observed/);
-        assert.match(
-          restarted.snapshot.output,
-          /agent database integrity gate for [a-z-]+: reason=[a-z-]+, mode=deferred, outcome=pending/,
-        );
-        assert.match(restarted.snapshot.output, /recovered after background inspection/);
+        await assertDeferredIntegrityGate(restarted.containerName, restarted.snapshot.output);
       }
       if (gatewayManagedMode) {
         // The launcher sets these only on its native Gateway child, including after a restart.
@@ -341,7 +428,7 @@ export function uncleanStopRestartTest(
           restarted.containerName,
           "sh",
           "-ec",
-          String.raw`pid=$(pgrep -of '^openclaw-gateway')
+          String.raw`pid=$(pgrep -of '^openclaw-gateway([[:space:]]|$)|^([^[:space:]]*/)?node /app/openclaw\.mjs gateway([[:space:]]|$)')
   for flag do
   tr '\0' '\n' < "/proc/$pid/environ" | grep -Fxq "$flag" || { echo "Missing $flag" >&2; exit 1; }
   done`,
@@ -529,7 +616,8 @@ async function inGatewayContainer<T>(
   );
 }
 
-const unverifiableOwner = /an unverifiable owner will not be reclaimed automatically/;
+const waitingForOwner = /waiting for the previous Gateway to stop/;
+const unverifiableOwner = /cannot verify Gateway ownership/;
 
 // The 3257 sequence on one retained state volume: the Pod stop reaches a
 // Gateway that holds its state lock mid-startup and ends it, then a new Pod
@@ -552,7 +640,7 @@ export function stoppedStarterReplacementTest(title: string, role: string | null
       podOwner: undefined,
       gatewayManagedMode: false,
       cpus: restartGatewayCpus,
-      until: ({ phases }: { phases: unknown[] }) => phaseAt(phases, "native-spawn") !== undefined,
+      until: ({ phases }: StartupProbeSnapshot) => phaseAt(phases, "native-spawn") !== undefined,
       act: async ({
         containerName,
         exited,
@@ -615,14 +703,13 @@ export function stoppedStarterReplacementTest(title: string, role: string | null
       podOwner: undefined,
       gatewayManagedMode: false,
       cpus: restartGatewayCpus,
-      until: ({ events, output }: { events: unknown[]; output: string }) =>
+      until: ({ events, output }: StartupProbeSnapshot) =>
         events.some(observedValue("ready", true)) || unverifiableOwner.test(output),
       act: undefined,
     });
     await withStartupProbeEvidence(replacement, async () => {
-      // Before the fix: "Waiting up to 95 seconds for the previous Gateway to
-      // release state; an unverifiable owner will not be reclaimed automatically",
-      // then "Gateway failed to start: cannot verify Gateway ownership".
+      // A verified stopped predecessor lets the replacement serve without an
+      // ownership error. A temporary native wait can still resolve to readiness.
       assert.doesNotMatch(replacement.snapshot.output, unverifiableOwner);
       assert.equal(replacement.snapshot.events.some(observedValue("ready", true)), true);
     });
@@ -634,9 +721,7 @@ export function stoppedStarterReplacementTest(title: string, role: string | null
 // The contender runs in another Pod (new hostname and PID namespace), so OpenClaw
 // refuses on the namespace match, as it did before this release: this pins that
 // cross-container refusal. The PID check for a holder in the caller's own
-// namespace is covered by the bridge unit tests in OpenClaw's
-// src/infra/gateway-lock-recovery.test.ts
-// (deploy/runtime/openclaw-terminated-gateway-namespace.patch).
+// namespace is covered by OpenClaw's src/infra/gateway-lock-recovery.test.ts.
 export function liveHolderKeepsStateTest(title: string): void {
   test(title, { ...imageTestOptions, timeout: 900_000 }, async (t) => {
     assert.ok(image !== undefined, "the runtime image must be selected");
@@ -654,7 +739,7 @@ export function liveHolderKeepsStateTest(title: string): void {
     } as const;
     const live = await runStartupProbeScenario(t, {
       ...scenario,
-      until: ({ events }: { events: unknown[] }) => events.some(observedValue("ready", true)),
+      until: ({ events }: StartupProbeSnapshot) => events.some(observedValue("ready", true)),
       act: undefined,
     });
     const readLock = async () => {
@@ -667,10 +752,11 @@ export function liveHolderKeepsStateTest(title: string): void {
       return { pid: lock.pid, ownerId: lock.ownerId };
     };
     const before = await readLock();
-    const refused = /is not attributable to the terminated namespace/;
+    const refused = /does not belong to the supplied namespace/;
     const contender = await runStartupProbeScenario(t, {
       ...scenario,
-      until: ({ output }: { output: string }) => unverifiableOwner.test(output),
+      until: ({ output, phases }: StartupProbeSnapshot) =>
+        phaseAt(phases, "native-spawn") !== undefined && waitingForOwner.test(output),
       act: async ({
         containerName,
         collect,
@@ -678,13 +764,17 @@ export function liveHolderKeepsStateTest(title: string): void {
         containerName: string;
         collect: () => Promise<{ output: string; running: boolean }>;
       }) => {
-        // The contender holds nothing while it waits; end it uncleanly there.
+        // Tini runs the wrapper, which runs the waiting native Gateway. Match
+        // that process relationship so the test does not depend on the CLI title.
         await runDocker([
           "exec",
           containerName,
           "sh",
           "-ec",
-          "kill -KILL $(pgrep -of '^openclaw-gateway')",
+          String.raw`wrapper=$(pgrep -P 1)
+pid=$(pgrep -P "$wrapper")
+case "$pid" in *[!0-9]*|'') echo "Expected one native Gateway child" >&2; exit 1;; esac
+kill -KILL "$pid"`,
         ]);
         const deadline = Date.now() + budgetMs;
         for (;;) {

@@ -4,11 +4,14 @@ import { availableParallelism, cpus } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { advisoryJournal, type RequireJournal } from "./cleanup.ts";
 import { sanitizeError } from "./failure-redaction.ts";
+import { runsFullIntegration } from "./full-integration-coverage.ts";
 import { startAgentNamespaceCapture } from "./k3d-diagnostics.ts";
 import { isOpenShellLane } from "./openshell-full-integration.ts";
 import { collectInstallationPhases } from "./openshell-installation-phase.ts";
-import { openShellRequiredEnv } from "./openshell-model-inputs.mjs";
+import { openShellRequiredEnv } from "./openshell-model-inputs.ts";
+import type { PostgresPreparationFailureReason } from "./prepare-postgres.ts";
 import { aggregateGroup } from "./runner-aggregate.ts";
 import {
   case2PhaseEnv,
@@ -36,6 +39,8 @@ import {
   parseArgs,
   repoRelativePath,
   resolveRepoPath,
+  scheduledFullLane,
+  selectFirstAgentSupport,
   selectLane,
   sourceEvidence,
   startOrder,
@@ -52,6 +57,7 @@ import {
   cleanupLimitMs,
   fileTimeout,
   laneDeadlineIssue,
+  watchStartDeadlineMs,
   laneDeadlinePassed,
   loadPrepare,
   preparationFailureText,
@@ -64,11 +70,13 @@ import {
 } from "./runner-preparation.ts";
 import { jobCancelling, killDescendants, runNode, type NodeResult } from "./runner-process.ts";
 import {
+  splitCaseFailure,
   readFileEvidence,
   validateExpectedTests,
   type FileEvidence,
 } from "./runner-reporter-output.ts";
 import { preparationIdentity, readRuntimeProvenance } from "./runtime-provenance.ts";
+import { upgradeLane } from "./suite-selection.ts";
 
 const entryURL = new URL(import.meta.url);
 const repositoryRoot = resolve(fileURLToPath(new URL("../..", entryURL)));
@@ -100,6 +108,7 @@ function emptyFileResult(path: string, issues: RunnerIssue[]) {
     tests,
     issues,
     cleanup: null,
+    [splitCaseFailure]: undefined,
   };
 }
 
@@ -119,6 +128,7 @@ function imageDigests(env: NodeJS.ProcessEnv) {
     prometheus: "OCC_TEST_OBSERVABILITY_PROMETHEUS_IMAGE",
     grafana: "OCC_TEST_OBSERVABILITY_GRAFANA_IMAGE",
     loki: "OCC_TEST_OBSERVABILITY_LOKI_IMAGE",
+    tempo: "OCC_TEST_OBSERVABILITY_TEMPO_IMAGE",
     pairController: "OCC_PROBE_CONTROLLER_IMAGE",
     pairBroker: "OCC_PROBE_BROKER_IMAGE",
     pairOldController: "OCC_PROBE_OLD_CONTROLLER_IMAGE",
@@ -141,6 +151,7 @@ async function runFile(
   { statePath, prepareFile, preparationId }: FilePreparation,
   setup: Setup,
   testName?: unknown,
+  requireJournal?: RequireJournal,
 ) {
   const issues: RunnerIssue[] = [];
   const relativePath = repoRelativePath(root, file.path);
@@ -182,22 +193,21 @@ async function runFile(
   const modelInputs = mergeEnv(inputs, file.env);
   if (prepareFile) {
     try {
-      const result =
-        (await setup(() =>
-          withinLimit(
-            () =>
-              prepareFile({
-                lane: { name: lane.name, env: lane.env, requiredEnv: lane.requiredEnv },
-                file,
-                statePath,
-                modelSelectors: {
-                  OCC_TEST_OPENSHELL_HARNESS: modelInputs.OCC_TEST_OPENSHELL_HARNESS,
-                  OCC_TEST_OPENSHELL_MODEL_BASE_URL: modelInputs.OCC_TEST_OPENSHELL_MODEL_BASE_URL,
-                },
-              }),
-            prepareLimitMs(),
-          ),
-        )) ?? {};
+      const prepare = () => {
+        requireJournal?.(true);
+        const options = {
+          lane: { name: lane.name, env: lane.env, requiredEnv: lane.requiredEnv },
+          file,
+          statePath,
+          modelSelectors: {
+            OCC_TEST_OPENSHELL_HARNESS: modelInputs.OCC_TEST_OPENSHELL_HARNESS,
+            OCC_TEST_OPENSHELL_MODEL_BASE_URL: modelInputs.OCC_TEST_OPENSHELL_MODEL_BASE_URL,
+          },
+          requireJournal,
+        };
+        return prepareFile(options);
+      };
+      const result = (await setup(() => withinLimit(prepare, prepareLimitMs()))) ?? {};
       const cleanup = optionalReporterField(result, "cleanup") ?? null;
       if (cleanup !== null && !isFileCleanup(cleanup)) {
         throw new Error("prepareFile cleanup must be a function");
@@ -279,6 +289,7 @@ async function runFile(
   let timeout: ReturnType<typeof fileTimeout> | undefined;
   let case2Directory: Case2Directory | undefined;
   let case2Phase: ReturnType<typeof readK3dCase2Phase>;
+  let reporterRoot = root;
   try {
     if (issues.length === 0) {
       // An externally prepared release case has no diagnostic collection state.
@@ -288,6 +299,7 @@ async function runFile(
           lane: lane.name,
           file: relativePath,
           preparationId,
+          laneDeadline: watchStartDeadlineMs(),
         }).catch(() => {
           console.error(
             `[run:${lane.name}] Agent namespace activity unavailable for ${relativePath}`,
@@ -311,6 +323,15 @@ async function runFile(
       if (installationProgress) {
         env.OCC_TEST_OPENSHELL_INSTALLATION_PROGRESS = "1";
       }
+      // Node reports physical case locations but names its file wrapper after the argument.
+      reporterRoot = await realpath(root);
+      // Watch startup can consume the last of the lane. Recheck after the final
+      // asynchronous setup step, before fileTimeout applies its one-second floor.
+      if (laneDeadlinePassed()) {
+        issues.push(laneDeadlineIssue(relativePath));
+      }
+    }
+    if (issues.length === 0) {
       const nodeStarted = performance.now();
       timeout = fileTimeout();
       const args = ["--test", "--test-reporter", reporterPath];
@@ -323,8 +344,6 @@ async function runFile(
         const escaped = testName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         args.push("--test-name-pattern", new RegExp(`^${escaped}$`).toString());
       }
-      // Node reports physical case locations but names its file wrapper after the argument.
-      const reporterRoot = await realpath(root);
       args.push(absolutePath);
       nodeResult = await runNode(args, {
         cwd: root,
@@ -359,6 +378,7 @@ async function runFile(
           relativePath,
           laneName: lane.name,
           expectedTests: file.expectedTests,
+          ownership: file.ownership,
           env,
           focused: testName !== undefined,
         },
@@ -385,7 +405,10 @@ async function runFile(
     const { cleanup } = prepared;
     if (cleanup) {
       try {
-        await setup(() => withinLimit(cleanup, cleanupLimitMs()));
+        await setup(() => {
+          requireJournal?.(true);
+          return withinLimit(cleanup, cleanupLimitMs());
+        });
         cleanupResult = { status: "passed" };
       } catch (error) {
         if (error instanceof StepTimeoutError) {
@@ -470,7 +493,7 @@ async function runFile(
   }
 
   if (nodeResult) {
-    validateExpectedTests(relativePath, file.expectedTests, tests, issues);
+    validateExpectedTests(relativePath, file, tests, issues);
 
     for (const skipped of tests.filter((testCase) =>
       ["skipped", "todo"].includes(testCase.status),
@@ -547,6 +570,7 @@ async function runFile(
       ? { openShellUnfinishedStage: unfinishedStage }
       : {}),
     ...(openShellReplacement ? { openShellReplacement } : {}),
+    [splitCaseFailure]: evidence[splitCaseFailure],
     ...(case2Phase ? { case2Phase } : {}),
     ...(installationProgress ? { installationPhases: installationPhases.result() } : {}),
     issues,
@@ -576,9 +600,31 @@ async function runLane(
   resultsPath: unknown,
   selectedFile: unknown,
   testName: unknown,
+  requireJournal?: RequireJournal,
 ) {
   const source = sourceEvidence(root);
-  const { lane, issues } = selectLane(manifest, laneName, selectedFile, testName);
+  const { lane: definition, issues } = selectLane(manifest, laneName, selectedFile, testName);
+  const scheduledBaseline =
+    laneName === upgradeLane &&
+    process.env.GITHUB_EVENT_NAME === "schedule" &&
+    runsFullIntegration(process.env);
+  if (scheduledBaseline) {
+    if (
+      selectedFile !== undefined ||
+      process.env.GITHUB_JOB !== "pr-safe-same-sha" ||
+      process.env.GITHUB_REF !== "refs/heads/main" ||
+      process.env.GITHUB_RUN_ATTEMPT !== "1"
+    ) {
+      throw new Error("Expected the scheduled baseline job on main without a file override.");
+    }
+    if (process.env.OCC_TEST_OPENSHELL_PREDECESSOR_SHA !== undefined) {
+      throw new Error("Scheduled Full must use HEAD^1 without a predecessor override.");
+    }
+  }
+  const lane =
+    scheduledBaseline && definition
+      ? scheduledFullLane(definition)
+      : selectFirstAgentSupport(definition, selectedFile !== undefined);
   issues.push(...source.issues);
   const files: ScheduledFileResult[] = [];
   let preservedNodeExitCode = 0;
@@ -621,10 +667,11 @@ async function runLane(
     };
     const results = new Array<ScheduledFileResult>(lane.files.length);
     let annotateFailure = process.env.GITHUB_ACTIONS === "true";
-    // Focused runs can omit files. The Full Integration view splits the OpenShell lane before selection.
+    // The Full Integration view splits the OpenShell lane before selection.
+    const splitOpenShellLane =
+      process.env.OCC_CI_SUITE_VIEW === "full-integration" && isOpenShellLane(lane.name);
     const originalFileOrder =
-      lane.files.length === manifest.lanes.get(lane.name)?.files.length &&
-      !(process.env.OCC_CI_SUITE_VIEW === "full-integration" && isOpenShellLane(lane.name));
+      lane.files.length === manifest.lanes.get(lane.name)?.files.length && !splitOpenShellLane;
     const runAt = async (index: number, mode: FileMode) => {
       const file = lane.files[index];
       if (!file) {
@@ -638,6 +685,7 @@ async function runLane(
         { statePath, prepareFile, preparationId },
         setup,
         testName,
+        requireJournal,
       );
       // Round both ends, so start + duration is the rounded end and never passes a
       // later file's start.
@@ -656,6 +704,28 @@ async function runLane(
           `::error title=Test lane failure::${message} Final lane results will follow.\n` +
             `::notice title=Test lane first failed file hint::Original manifest file ordinal ${ordinal}.\n`,
         );
+        if (splitOpenShellLane && selectedFile === undefined && testName === undefined) {
+          process.stderr.write(
+            `::notice title=Test lane first failed split file hint::Split-lane file position ${index + 1}.\n`,
+          );
+          const failure = result[splitCaseFailure];
+          if (
+            failure &&
+            result.cleanup?.status === "passed" &&
+            result.issues.every(
+              ({ code, status }) => code === "expected-test-not-passed" && status === "failed",
+            )
+          ) {
+            process.stderr.write(
+              `::notice title=Native first-Agent proof failure::The registered native redeployment case reported a failure at proof stage ${failure.failureStage}.\n`,
+            );
+            if (failure.modelPhase) {
+              process.stderr.write(
+                `::notice title=Native first-Agent model-outcome phase::The registered native redeployment case reported a model-outcome failure during its ${failure.modelPhase} proof.\n`,
+              );
+            }
+          }
+        }
       }
       process.stderr.write(
         `run-tests: ${result.status} ${result.path} ${(wallDurationMs / 1000).toFixed(1)}s${mode === "parallel" ? " (parallel)" : ""}\n`,
@@ -783,17 +853,25 @@ async function completePhaseChild() {
   });
   let exitCode = 1;
   let uncertain = false;
-  let error: { code: "phase-failed" } | undefined;
+  let journalMissing = false;
+  const requireJournal: RequireJournal = (present) => {
+    if (!present || journalMissing) {
+      // Remember the loss even if the resource owner subsequently reports another error.
+      journalMissing = true;
+      throw new Error("Expected cleanup journal is missing.");
+    }
+  };
+  let phaseError:
+    | { code: "phase-failed"; reason?: PostgresPreparationFailureReason }
+    | { code: "cleanup-state-missing" }
+    | undefined;
   try {
     // Null has no fields. Other JSON values with no phase leave the default reply.
     if (request === null || request === undefined) {
       throw new TypeError("Missing lifecycle phase request.");
     }
-    const { phase, root, lane, statePath, resultsPath, manifestPath, file, testName } = isRecord(
-      request,
-    )
-      ? request
-      : {};
+    const { phase, root, lane, statePath, resultsPath, manifestPath, file, testName, expectState } =
+      isRecord(request) ? request : {};
     if (phase === "prepare") {
       if (typeof root !== "string") {
         throw new Error("Invalid lifecycle phase root.");
@@ -815,8 +893,13 @@ async function completePhaseChild() {
       if (!isRecord(owner) || typeof owner.cleanupState !== "function") {
         throw new Error("Invalid lifecycle cleanup owner.");
       }
-      const cleaned: unknown = Reflect.apply(owner.cleanupState, owner, [statePath]);
-      await cleaned;
+      const cleaned: unknown = Reflect.apply(owner.cleanupState, owner, [
+        statePath,
+        { requireJournal: expectState === true ? requireJournal : undefined },
+      ]);
+      if ((await cleaned) === false && expectState === true) {
+        requireJournal(false);
+      }
       exitCode = 0;
     } else if (phase === "run") {
       if (typeof manifestPath !== "string") {
@@ -826,16 +909,44 @@ async function completePhaseChild() {
       if (typeof root !== "string") {
         throw new Error("Invalid lifecycle phase root.");
       }
-      exitCode = await runLane(root, manifest, lane, statePath, resultsPath, file, testName);
+      exitCode = await runLane(
+        root,
+        manifest,
+        lane,
+        statePath,
+        resultsPath,
+        file,
+        testName,
+        requireJournal,
+      );
       uncertain = abandonedSteps > 0;
     }
-  } catch {
-    // Command owners can embed opaque argv and output in Error.message. Only
-    // this closed category crosses the phase boundary, never exception text.
-    error = { code: "phase-failed" };
+  } catch (error) {
+    // Command owners can embed opaque argv and output in Error.message. Send
+    // only fixed categories and reasons across the phase boundary.
+    phaseError = { code: "phase-failed" };
+    if (
+      isRecord(request) &&
+      request.phase === "prepare" &&
+      error instanceof Error &&
+      "prepareFailureReason" in error
+    ) {
+      const reason = error.prepareFailureReason;
+      if (
+        reason === "docker-subnet-exhausted" ||
+        reason === "postgres-connection-refused" ||
+        reason === "workspace-node-check-failed"
+      ) {
+        phaseError.reason = reason;
+      }
+    }
     exitCode = 1;
   }
-  process.send({ type: "ci-lifecycle-result", exitCode, uncertain, error });
+  if (journalMissing) {
+    phaseError = { code: "cleanup-state-missing" };
+    exitCode = 1;
+  }
+  process.send({ type: "ci-lifecycle-result", exitCode, uncertain, error: phaseError });
   await new Promise(() => {});
 }
 
@@ -930,6 +1041,15 @@ async function main() {
     if (!laneName || !options.state || !options.results) {
       throw new Error(`run requires <lane>, --state, and --results\n${usage()}`);
     }
+    const job = await advisoryJournal(laneName, options.state, options.results);
+    function requireAdvisoryJournal(present: boolean) {
+      if (!present) {
+        throw new Error("Missing Advisory journal");
+      }
+    }
+    if (job) {
+      requireAdvisoryJournal(job.present);
+    }
     return runLane(
       root,
       manifest,
@@ -938,6 +1058,8 @@ async function main() {
       resolve(root, options.results),
       options.file,
       testName,
+      // Keep an empty journal through per-file cleanup for the final bound cleanup.
+      job ? requireAdvisoryJournal : undefined,
     );
   }
 

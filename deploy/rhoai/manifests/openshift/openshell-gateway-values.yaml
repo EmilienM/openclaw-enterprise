@@ -1,4 +1,8 @@
-# OpenShift test-cluster profile for the pinned OpenShell v0.1.6 chart.
+# OpenShift test-cluster profile for the pinned OpenShell v0.1.13 chart.
+# The gateway runs in managed workspace mode: OpenShell creates the workspace
+# namespaces and owns Sandbox storage. The service integration is a prototype
+# pending RFC review and cluster qualification.
+# Managed supervisors have unrestricted egress by OpenShell's own policy.
 # The plaintext, unauthenticated gateway is for isolated single-tenant clusters.
 # Its NetworkPolicy boundary matches namespace and pod labels, and labels are not
 # an authentication boundary: a user who can set them can reach the gateway.
@@ -9,17 +13,28 @@ server:
   disableTls: true
   auth:
     allowUnauthenticatedUsers: true
+  # Managed workspace PVCs otherwise take the cluster default StorageClass,
+  # silently changing the storage this profile assumes. Pin the same class the
+  # prepare-inputs profile selects for the OCE gateway PVC (gp3-csi).
+  workspaceStorageClass: gp3-csi
+  # Sandbox Pods take the openshell-sandbox RuntimeClass
+  # (base/openshell/openshell-runtimeclass.yaml): crun on the oce-role=agent
+  # nodes. OCC sets no RuntimeClass, so without this the scheduler can place
+  # Sandboxes on the control node. Applies to Sandboxes created afterward.
+  defaultRuntimeClassName: openshell-sandbox
   drivers:
     kubernetes:
-      allowDriverConfig: true
       resourceAdmission:
         enabled: false
-      workspaceMode: operator
-      operatorNamespaceLabel: openshell.ai/openclaw-workspace=true
-# OpenShell 0.1.5 rejects Sandbox template labels unless the operator allows them.
-# Images: Red Hat Konflux builds of the v0.1.6-rhaiv.3 midstream release
+      workspaceMode: managed
+# OpenShell rejects Sandbox template labels unless the operator allows them.
+# Images: Red Hat Konflux builds of the v0.1.13-rhaiv.1 midstream release
 # (opendatahub-io/openshell), published on quay.io/opendatahub.
 gatewayConfig:
+  # OCE fetches sandbox service documents through the gateway and needs the
+  # gateway-mediated service URLs this chart disables by default.
+  openshell.gateway:
+    enable_gateway_service_routing: true
   openshell.drivers.kubernetes:
     allowed_pod_labels:
       - openclaw.dev/*
@@ -43,14 +58,14 @@ gateway:
   image:
     registry: quay.io
     repository: opendatahub/odh-openshell-gateway
-    digest: sha256:818aa0661fdf6a1e23a0484042aa5052a4ff3992eba196bc7a15837df1d1eb50
+    digest: sha256:17ec90ef33560be872d3a54a10ac80371cf79e8090eda26e0a3bceac2d164e71
 sandboxRuntime:
   image:
     registry: quay.io
     repository: opendatahub/odh-openshell-sandbox
-    digest: sha256:a26749a10cb0c68e56784486bc287a7a6ee5af0e65a6b3a2dc1c94d67cbcf144
+    digest: sha256:42c10dd54814268bd5c01b94a0d3aa145007770fb7d93f3ecc1e2be2ba84379f
 supervisor:
   image:
     registry: quay.io
     repository: opendatahub/odh-openshell-supervisor
-    digest: sha256:7d9f48627abef8a7d9518a46b7e74875fa7187ca503bcd2e15533cb7d4fc745a
+    digest: sha256:f1b635c8caa8c736e9426332aa350c238706157783a32e24837a19dce09300ba
