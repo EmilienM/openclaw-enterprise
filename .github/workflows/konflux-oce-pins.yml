@@ -33,7 +33,8 @@ on:
       - pnpm-lock.yaml
       - pnpm-workspace.yaml
   # deploy/konflux/refresh-pins.sh dispatches the check on its branch, because
-  # pushes made with the workflow token start no workflows.
+  # GitHub holds the pull_request run of a bot pull request until someone
+  # approves it. The report job makes the dispatched result count there.
   workflow_dispatch:
 
 concurrency:
@@ -72,3 +73,31 @@ jobs:
         run: python3 deploy/konflux/assemble.py --check
       - name: Shell scripts
         run: shellcheck -S warning -x deploy/konflux/*.sh deploy/konflux/*/*.sh
+
+  # GitHub leaves the checks of a dispatched run off the pull request, even on
+  # its head commit. A commit status does show there. It carries the name of the
+  # check, so a merge rule on that name accepts either.
+  report:
+    name: Report dispatched check
+    needs: check
+    if: always() && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Set the commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.check.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          state=failure
+          if [[ $RESULT == success ]]; then
+            state=success
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
+            -f state="$state" \
+            -f context='Check OCE Konflux pins' \
+            -f description="Dispatched check: ${RESULT}" \
+            -f target_url="$RUN_URL"

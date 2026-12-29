@@ -168,6 +168,8 @@ images. When the pins check or the assembly fails (an upstream recipe change
 near a patch context), the pull request is a draft with the output; the recipe
 patch is refreshed in a separate pull request (see
 [recipe-patches/README.md](recipe-patches/README.md)). The job closes its own
-pull request once main has the pins. Pushes made with the workflow token start
-no workflows, so the job dispatches the pins check on its branch, and the
+pull request once main has the pins. GitHub holds the workflows of a bot pull
+request until someone approves them, so the job dispatches the pins check on its
+branch. The dispatched run reports its result as a commit status, because GitHub
+does not show the checks of a dispatched run on a pull request. The
 Konflux builds on that pull request may need a maintainer to close and reopen it.
